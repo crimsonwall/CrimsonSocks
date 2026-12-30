@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import com.crimsonwall.crimsonsocks.socks.SocksServer;
 import com.crimsonwall.crimsonsocks.socks.StreamSession;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.InputStream;
@@ -303,10 +304,11 @@ class TlsInterceptionTest {
             context.init(keys.getKeyManagers(), null, null);
             Thread thread = new Thread(() -> {
                 try (Socket raw = listener.accept()) {
+                    // Start the delay when the ClientHello arrives, not at TCP accept.
+                    int first = raw.getInputStream().read();
                     Thread.sleep(delayMs);
-                    SSLSocket tls = (SSLSocket) context.getSocketFactory()
-                            .createSocket(raw, null, raw.getPort(), true);
-                    tls.setUseClientMode(false);
+                    SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(
+                            raw, new ByteArrayInputStream(new byte[] {(byte) first}), true);
                     SSLParameters parameters = tls.getSSLParameters();
                     parameters.setApplicationProtocols(alpn);
                     tls.setSSLParameters(parameters);
