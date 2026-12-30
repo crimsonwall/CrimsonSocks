@@ -1,0 +1,18 @@
+[versions]
+zap = "2.17.0"
+netty = "4.1.100.Final"
+network = "0.27.0"
+
+[libraries]
+zap = { module = "org.zaproxy:zap", version.ref = "zap" }
+netty-handler = { module = "io.netty:netty-handler", version.ref = "netty" }
+netty-codec = { module = "io.netty:netty-codec", version.ref = "netty" }
+netty-codec-http2 = { module = "io.netty:netty-codec-http2", version.ref = "netty" }
+netty-codec-socks = { module = "io.netty:netty-codec-socks", version.ref = "netty" }
+bnd-annotation = { module = "biz.aQute.bnd:biz.aQute.bnd.annotation", version = "7.2.3" }
+findbugs-annotations = { module = "com.google.code.findbugs:findbugs-annotations", version = "3.0.1" }
+
+[plugins]
+spotless = "com.diffplug.spotless:6.25.0"
+zaproxy-addon = "org.zaproxy.add-on:0.13.1"
+zaproxy-common = "org.zaproxy.common:0.5.0"

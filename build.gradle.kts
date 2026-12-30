@@ -1,0 +1,122 @@
+import org.zaproxy.gradle.addon.AddOnStatus
+
+plugins {
+    id("java-library")
+    alias(libs.plugins.spotless)
+    alias(libs.plugins.zaproxy.addon)
+    alias(libs.plugins.zaproxy.common)
+}
+
+description = "SOCKS5/SOCKS4 proxy server add-on for ZAP that inspects and captures TCP traffic (with UDP relay)."
+
+val automationAddonJar = providers.gradleProperty("automationAddonJar").getOrElse(
+    "${System.getProperty("user.home")}/.ZAP/plugin/automation-beta-0.62.0.zap",
+)
+
+zapAddOn {
+    addOnName.set("CrimsonSocks")
+    addOnStatus.set(AddOnStatus.BETA)
+
+    manifest {
+        zapVersion.set("2.17.0")
+        author.set("Renico Koen / CrimsonWall")
+        url.set("https://github.com/crimsonwall/crimsonsocks")
+        extensions {
+            register("com.crimsonwall.crimsonsocks.ExtensionCrimsonSocks")
+            register("com.crimsonwall.crimsonsocks.af.ExtensionCrimsonSocksAutomation") {
+                classnames {
+                    allowed.set(listOf("com.crimsonwall.crimsonsocks.af"))
+                }
+                dependencies {
+                    addOns {
+                        register("automation") {
+                            version.set(">= 0.62.0")
+                        }
+                    }
+                }
+            }
+        }
+        dependencies {
+            addOns {
+                register("network") {
+                    version.set(">= 0.27.0")
+                }
+            }
+        }
+    }
+
+    apiClientGen {
+        api.set("com.crimsonwall.crimsonsocks.api.CrimsonSocksAPI")
+        messages.set(file("src/main/resources/com/crimsonwall/crimsonsocks/resources/Messages.properties"))
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+group = "org.zaproxy.addon"
+
+configure<JavaPluginExtension> {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.compilerArgs = options.compilerArgs + "-Xlint:processing"
+    options.compilerArgs = options.compilerArgs - "-Werror"
+}
+
+dependencies {
+    compileOnly(libs.zap)
+    // Netty: codec/handler are provided by the network add-on at runtime -> compileOnly.
+    compileOnly(libs.netty.handler)
+    compileOnly(libs.netty.codec)
+    compileOnly(libs.netty.codec.http2)
+    // SOCKS codecs are NOT bundled by ZAP -> ship only codec-socks classes (not its transitive
+    // deps like netty-buffer/netty-transport/netty-common which the network add-on provides).
+    implementation(libs.netty.codec.socks) {
+        exclude(group = "io.netty", module = "netty-common")
+        exclude(group = "io.netty", module = "netty-buffer")
+        exclude(group = "io.netty", module = "netty-transport")
+        exclude(group = "io.netty", module = "netty-codec")
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    compileOnly(libs.bnd.annotation)
+    compileOnly(libs.findbugs.annotations)
+    compileOnly(files(automationAddonJar))
+
+    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+}
+
+tasks.test {
+    useJUnitPlatform()
+}
+
+configure<com.diffplug.gradle.spotless.SpotlessExtension> {
+    java {
+        // Override the default ZAP license header with our own.
+        clearSteps()
+        licenseHeader(
+            """
+            /*
+             * CrimsonSocks - SOCKS5 proxy server for ZAP.
+             *
+             * Renico Koen / Crimson Wall / 2026.
+             *
+             * Licensed under the Apache License, Version 2.0 (the "License");
+             * you may not use this file except in compliance with the License.
+             * You may obtain a copy of the License at
+             *
+             *     http://www.apache.org/licenses/LICENSE-2.0
+             *
+             * Unless required by applicable law or agreed to in writing, software
+             * distributed under the License is distributed on an "AS IS" BASIS,
+             * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+             * See the License for the specific language governing permissions and
+             * limitations under the License.
+             */
+            """.trimIndent(),
+        )
+    }
+}

@@ -1,0 +1,178 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>CrimsonSocks Help</title>
+<style>
+body { font-family: sans-serif; line-height: 1.4; }
+code, pre { font-family: monospace; }
+pre { background: #f4f4f4; padding: 8px; border: 1px solid #ddd; }
+.warning { color: #a02020; font-weight: bold; }
+</style>
+</head>
+<body>
+<a name="crimsonsocks"></a>
+<h1>CrimsonSocks</h1>
+
+<p>CrimsonSocks is a ZAP add-on that runs an embedded <strong>SOCKS5/SOCKS4 proxy server</strong> so arbitrary applications can route TCP (and SOCKS5 UDP) traffic through ZAP. Connections can be inspected (captured as raw bytes, shown as hex/text, optionally TLS-intercepted and HTTP-reassembled into ZAP History) or passed through untouched.</p>
+
+<h2>Features</h2>
+<ul>
+<li><strong>SOCKS5</strong> (RFC 1928/1929): CONNECT and UDP ASSOCIATE; optional username/password authentication.</li>
+<li><strong>SOCKS4/4a</strong>: CONNECT including SOCKS4a hostname requests (rejected when proxy authentication is enabled, because SOCKS4 has no password authentication).</li>
+<li><strong>Pass-through mode</strong>: blind bidirectional relay with read-driven backpressure and TCP half-close propagation.</li>
+<li><strong>Inspect mode</strong>: bounded raw capture per direction (continuous hex dump or text view), protocol/SNI detection.</li>
+<li><strong>TLS interception (MITM)</strong>: per-host leaf certificates minted using ZAP's root CA from the <code>network</code> add-on. ALPN negotiates HTTP/2 when offered by both client and upstream (otherwise HTTP/1.1). Per-rule TLS policies allow MITM, no-MITM (capture ciphertext), or SNI-based bypass for pinned/mTLS apps; upstream trust (trust-all/system/custom CA), mTLS client certificates, SNI override, TLS min/max versions and ALPN mode are configurable. STARTTLS upgrades are intercepted mid-stream.</li>
+<li><strong>HTTP integration</strong>: HTTP/1.x request/response pairs (Content-Length, chunked, close-delimited, HEAD, 1xx interim responses, keep-alive) and HTTP/2 streams (HPACK headers + DATA + trailers/gRPC) are reassembled and published as paired <code>TYPE_PROXIED</code> History/Sites entries. Exchanges are also shown in the stream's HTTP tab with Open in History / Send to Requester / Replay actions and HAR export.</li>
+<li><strong>WebSocket reassembly</strong>: RFC 6455 frames after HTTP/1.1 Upgrade or HTTP/2 extended CONNECT (RFC 8441) are unmasked, fragmented text/binary messages reassembled and control frames shown in a dedicated WebSocket tab.</li>
+<li><strong>PCAP export</strong>: selected or all sessions can be exported as reconstructed PCAP files (Ethernet/IPv4-IPv6/TCP or UDP built from captured payloads; recorded chunk timestamps preserved when available; UDP/QUIC datagrams preserved).</li>
+<li><strong>Enterprise egress routing</strong>: connect directly, via HTTP/HTTPS CONNECT or SOCKS5 upstream proxies or a multi-hop chain (<code>http://proxy:8080 &gt; socks5://jump:1080</code>); proxy auth supports None, Basic, NTLMv2 and Negotiate/Kerberos (SPNEGO); proxy discovery supports manual, system proxy and PAC file/URL; per-rule route overrides; route health cache. DNS modes: system, proxy-side/upstream, custom UDP/TCP/DoT/DoH servers, static hosts file overrides, DNS timeout and Happy Eyeballs all-address connect attempts. UDP ASSOCIATE chains through a single upstream SOCKS5 proxy; UDP is blocked rather than leaked direct when the route cannot carry it.</li>
+<li><strong>Host rules</strong>: ordered Java regex rules (full-host match) selecting Inspect vs. Pass-through, per-rule TLS mode (default/MITM/no-MITM) and per-rule route override, with rule testing, reordering, import/export and atomic save/cancel.</li>
+<li><strong>Headless API &amp; Automation</strong>: all session history and controls via the ZAP API; Automation Framework job <code>crimsonsocks</code> (start/stop/apply/restart + profile/settings); configuration profile JSON import/export; optional JSON-lines audit log with redaction of sensitive headers/bodies in HAR and audit exports.</li>
+</ul>
+
+<h2>Requirements and Limitations</h2>
+<ul>
+<li>ZAP 2.17.0 or later and the <code>network</code> add-on (for TLS interception / ZAP CA).</li>
+<li>SOCKS5 <code>BIND</code> is rejected with <code>COMMAND_UNSUPPORTED</code>. UDP ASSOCIATE is relayed without capture/content inspection and fragmented UDP datagrams (FRAG != 0) are dropped.</li>
+<li>HTTP/2 over TLS is reassembled when both client and upstream negotiate <code>h2</code>; protocol mismatches close with an error. Cleartext h2c prior-knowledge is not decoded. WebSocket over HTTP/2 extended CONNECT and permessage-deflate decompression are not decoded.</li>
+<li>PCAP export reconstructs synthetic TCP packets from captured payloads (decrypted application data for TLS-intercepted streams), not original wire packets.</li>
+<li>UDP traffic is not captured or TLS-intercepted; it is relayed as pass-through.</li>
+<li>Target hostnames are resolved asynchronously off the Netty event loop. Upstream proxy chaining sends the hostname to the upstream proxy when possible.</li>
+<li>Proxy passwords are obfuscated (not encrypted) in ZAP's configuration and are never logged. TLS upstream trust uses trust-all, matching ZAP's default proxy behaviour; there is no upstream client-certificate option yet.</li>
+<li>Inspection/TLS/relay errors mark the stream <code>ERROR</code> with a visible reason and close the stream; there is no silent fail-open after a broken handshake.</li>
+<li>Session history is bounded by a retained-session count and a total captured-memory limit; oldest closed sessions are evicted first.</li>
+</ul>
+
+<a name="crimsonsocks.options"></a>
+<h2>Options: CrimsonSocks</h2>
+<p>Open <strong>Tools &rarr; Options &rarr; CrimsonSocks</strong>. Settings are grouped into sections:</p>
+
+<h3>Server</h3>
+<ul>
+<li><strong>Enable SOCKS5 server</strong> &mdash; desired runtime state. The status line at the top shows the actual listening state or the last bind error.</li>
+<li><strong>Bind address</strong> &mdash; default <code>127.0.0.1</code>. A non-loopback bind without authentication is rejected; binding to a non-loopback address exposes the proxy to the network and shows a warning.</li>
+<li><strong>Port</strong> &mdash; default <code>1080</code>.</li>
+</ul>
+
+<h3>Authentication</h3>
+<ul>
+<li><strong>Mode</strong> &mdash; None, or Username and password (RFC 1929). Username/password fields are enabled only when required and must both be non-empty.</li>
+<li>Credentials are stored obfuscated in ZAP's <code>config.xml</code>. Failed authentications are rate-limited per client IP and do not log usernames.</li>
+</ul>
+
+<h3>Inspection and TLS</h3>
+<ul>
+<li><strong>Mode</strong> &mdash; Pass-through (blind relay, no capture) or Inspect (capture + optional TLS interception; the default for new installs). Also switchable from the panel status row. Changes apply to new connections.</li>
+<li><strong>Intercept TLS</strong> &mdash; enabled only when inspecting and the ZAP certificate service is available. The CA status line shows availability or the reason TLS is unavailable.</li>
+<li><strong>Export ZAP CA</strong> &mdash; exports the root CA certificate to a PEM/CRT file (overwrite is confirmed) so client tools can trust intercepted certificates.</li>
+<li><strong>Feed reassembled HTTP/1.x exchanges into ZAP History</strong> &mdash; publishes paired requests/responses to History and the Sites tree.</li>
+</ul>
+
+<h3>Capture and retention</h3>
+<ul>
+<li><strong>Captured bytes per direction (KiB)</strong> &mdash; raw bytes kept for each direction per stream; <code>0</code> disables payload capture.</li>
+<li><strong>Total captured memory limit (MiB)</strong> &mdash; when exceeded, the oldest closed sessions are evicted.</li>
+<li><strong>Retained sessions</strong> &mdash; maximum history rows/sessions retained.</li>
+</ul>
+
+<h3>Upstream proxy chaining</h3>
+<ul>
+<li><strong>Connect via</strong> &mdash; Direct, Upstream HTTP CONNECT proxy, or Upstream SOCKS5 proxy.</li>
+<li><strong>Proxy host/port/username/password</strong> &mdash; used when chaining. HTTP uses <code>Proxy-Authorization: Basic</code>; SOCKS5 uses RFC 1929 username/password when selected by the upstream.</li>
+<li><strong>Test upstream connectivity</strong> &mdash; tests the currently entered route (Direct, HTTP CONNECT or SOCKS5), credentials and a configurable target host/port in the background and shows success/failure with elapsed time before saving.</li>
+</ul>
+
+<h3>TLS policy and client certificates</h3>
+<ul>
+<li><strong>Upstream trust</strong> &mdash; trust all (ZAP default), system trust store, or custom CA bundle. Client certificate/key (PEM or PKCS12) enable mTLS to targets/HTTPS proxies. SNI override, ALPN mode (Auto/HTTP2/HTTP1.1) and min/max TLS versions are configurable.</li>
+</ul>
+
+<h3>DNS and address resolution</h3>
+<ul>
+<li>Choose System DNS, Proxy-side/upstream DNS when chaining, or Custom DNS servers (<code>udp:</code>, <code>tcp:</code>, <code>tls:</code>, <code>https://</code> DoH), with timeout, static <code>host=ip</code> overrides and Happy Eyeballs staggered IPv4/IPv6 attempts.</li>
+</ul>
+
+<h3>Audit and redaction</h3>
+<ul>
+<li>Optional JSON-lines audit log for finished sessions and redaction of sensitive headers/bodies (with extra regexes) in HAR and audit exports.</li>
+</ul>
+
+<h3>Timeouts</h3>
+<ul>
+<li><strong>SOCKS handshake timeout</strong>, <strong>Upstream connect timeout</strong>, and <strong>Idle connection timeout</strong> (0 disables idle timeout). Timeouts apply to new connections.</li>
+</ul>
+
+<a name="crimsonsocks.hostrules"></a>
+<h2>Options: Host Rules</h2>
+<p>Host rules decide per destination whether a stream is inspected or passed through.</p>
+<ul>
+<li>Patterns are Java regular expressions matched against the <strong>entire</strong> destination hostname/IP using <code>Matcher.matches()</code>. Use <code>.*</code> for substring matching (for example <code>.*\.example\.com</code>).</li>
+<li>Rules are evaluated in order; the first enabled rule that matches wins. If no rule matches, the global inspection mode applies.</li>
+<li>Use <strong>Add/Edit/Duplicate/Remove/Move Up/Move Down</strong>; changes are made on a draft and apply only when Options is saved (Cancel reverts).</li>
+<li>The <strong>Test</strong> field shows which rule matches a hostname and the resulting action.</li>
+<li>Import/Export uses JSON arrays with <code>name</code>, <code>pattern</code>, <code>enabled</code>, <code>inspect</code>; import can append to or replace existing rules. Invalid regexes, empty names/patterns and duplicate names are rejected; the dialog stays open so input is not lost.</li>
+<li>The default rule inspects loopback destinations (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>); everything else follows the global mode.</li>
+</ul>
+
+<h2>CrimsonSocks Panel</h2>
+<p>The status panel appears under <strong>View &rarr; Show Tab &rarr; CrimsonSocks</strong>.</p>
+<ul>
+<li><strong>Toolbar</strong>: Start/Stop, Clear History (removes closed sessions; active sessions remain visible), Disconnect All (confirms, closes active connections and clears history), Pause/Resume UI updates, Export menu, and Settings menu (CrimsonSocks Options, Host Rules, Connectivity probe, Export/Import configuration profile, Export ZAP CA). A separate filter row has a text search field (Escape clears it), state filter (All/Active/Closed/Errors/Inspected/Pass-through) and Reset button. Empty states explain when there are no streams or no filter matches.</li>
+<li><strong>Status row</strong>: listening address, active/total counts, paused indicator, or stopped state with a friendly last error. On the right are quick <strong>Capture</strong> (Pass-through/Inspect) and <strong>TLS MITM</strong> controls that apply to new connections without opening Options (TLS is disabled when unavailable).</li>
+<li><strong>Table</strong>: ID, local start time, client, target, matched rule, mode (Pass-through/Inspect/Inspect + TLS), bytes up/down, state, duration. Columns sort by typed values; default order is newest first. Right-click for copy/filter, one-click host rules (Always inspect this host / Pass through this host / Manage host rules), close connection, open last HTTP exchange in History or Requester, and raw exports.</li>
+<li><strong>Summary tab</strong>: structured stream metadata (client, target, resolved target, rule, detected protocol, durations, bytes, captured/truncated amounts, TLS SNI/protocol/cipher/certificate/ALPN, HTTP exchange count, error). With no selection it shows onboarding instructions with direct buttons for Options, Host Rules and Export ZAP CA plus a copyable curl/proxychains snippet.</li>
+<li><strong>HTTP tab</strong>: exchange selector with separate request and response panes, Copy request/response buttons, and <strong>Open in History</strong> / <strong>Send to Requester</strong> actions for exchanges published to ZAP History. HTTP/2 exchanges are shown as reconstructed HTTP/1.1-style text with the stream/authority preserved.</li>
+<li><strong>WebSocket tab</strong>: table of reassembled WebSocket messages/control frames (time, direction, type, size) with Auto/Text/Hex payload preview and copy button.</li>
+<li><strong>Connectivity probe dialog</strong>: probe targets directly and/or via the current configured route, showing connect success, TLS/ALPN info, certificate/cipher detail, errors and elapsed time.</li>
+<li><strong>Client to Server / Server to Client tabs</strong>: Hex/Text view switch, Find next across pages, Follow tail toggle, Prev/Next paging for captures over 32 KiB per page, Copy/Export of the full capture, continuous offsets in hex view, truncation banner and explanatory empty states. Live updates preserve scroll position. TLS-intercepted streams show decrypted application data; non-intercepted TLS streams show raw ciphertext.</li>
+<li><strong>Persistent UI state</strong>: split-pane divider, table column order/widths, filter/state selection, selected detail tab and last export directory are restored next time ZAP opens.</li>
+<li><strong>Export menu</strong>: all sessions as JSON (metadata), reassembled HTTP exchanges as HAR, selected stream or all streams as reconstructed PCAP, selected direction raw or hex, copy connection snippet. Overwrite is confirmed.</li>
+</ul>
+<p>Streams update live (roughly four times a second) while selected; Pause freezes UI refreshes without stopping server capture. Row states are also written as text and active/error rows are bold, so state does not rely on colour alone; colours follow the current ZAP Look &amp; Feel.</p>
+
+<a name="crimsonsocks.api"></a>
+<h2>ZAP API</h2>
+<p>API prefix: <code>crimsonsocks</code>. Works in GUI and headless/daemon mode because session history is owned by the server.</p>
+
+<h3>Views</h3>
+<ul>
+<li><code>status</code> &mdash; running, enabled, bindAddress, port, activeStreams, totalStreams, inspectionMode, tlsInterception, tlsAvailable, tlsError, feedHistory, upstreamMode, lastError (all keys always present).</li>
+<li><code>streams</code> &mdash; paginated session list; optional <code>offset</code> (default 0) and <code>count</code> (default 100, max 1000).</li>
+<li><code>stream</code> &mdash; one session by <code>id</code> (active or closed while retained).</li>
+<li><code>streamCount</code> &mdash; retained session count.</li>
+<li><code>streamCapture</code> &mdash; <code>id</code>, optional <code>direction</code> (<code>up</code>/<code>down</code>, default up), optional <code>format</code> (<code>hex</code>, <code>text</code>, <code>base64</code>).</li>
+<li><code>webSocketMessages</code> &mdash; <code>id</code>; returns reassembled WebSocket messages (time, direction, type, control, size, payloadBase64, payloadText).</li>
+<li><code>hostRules</code> &mdash; current ordered rule list.</li>
+</ul>
+
+<h3>Actions</h3>
+<ul>
+<li><code>start</code>, <code>stop</code> &mdash; control the server (start failure returns the bind/error message).</li>
+<li><code>clearStreams</code> / <code>disconnectAll</code> &mdash; close active connections and clear history.</li>
+<li><code>clearHistory</code> &mdash; remove closed/error sessions, keeping active ones.</li>
+<li><code>closeStream</code> (<code>id</code>) &mdash; close one stream.</li>
+<li><code>setInspectionMode</code> (<code>mode</code> = <code>PASS_THROUGH</code> or <code>INSPECT</code>).</li>
+<li><code>setTlsInterception</code> (<code>enabled</code> = true/false; fails if ZAP CA unavailable).</li>
+<li><code>setFeedHistory</code> (<code>enabled</code> = true/false).</li>
+<li><code>setHostRules</code> (<code>rules</code> = JSON array string of {name,pattern,enabled,inspect}); validated and persisted.</li>
+<li><code>exportCaCert</code> (<code>path</code>) &mdash; exports ZAP CA; path must be inside ZAP home, end in <code>.pem/.crt/.cer</code>, and not already exist.</li>
+<li><code>exportStream</code> (<code>id</code>, <code>direction</code>, <code>path</code>, optional <code>format</code> = raw/hex/text/pcap) &mdash; writes capture to a new file inside ZAP home; <code>pcap</code> writes a reconstructed TCP/UDP PCAP for the whole session.</li>
+<li><code>testUpstream</code> (optional <code>host</code>, <code>port</code>) &mdash; tests the configured egress route/auth/DNS and returns success, elapsedMs, detail.</li>
+<li><code>probe</code> (<code>host</code>, <code>port</code>, optional <code>tls</code>, <code>route</code>) &mdash; returns connected, TLS protocol/cipher/ALPN, certificate subject, error and elapsedMs.</li>
+<li><code>exportProfile</code> / <code>importProfile</code> (<code>path</code> inside ZAP home, <code>.json</code>) &mdash; portable configuration and host-rule profiles.</li>
+</ul>
+
+<h2>Troubleshooting</h2>
+<ul>
+<li><strong>Server will not start</strong> &mdash; the panel and Options status show the bind error (port in use, permission denied, invalid address). Fix the address/port and save/enable again, or use Start in the panel.</li>
+<li><strong>Authentication fails</strong> &mdash; ensure mode is Username and password with non-empty credentials; use <code>curl --proxy-user user:pass --socks5-hostname host:port</code> (curl uses proxy-user for SOCKS5 authentication).</li>
+<li><strong>TLS interception unavailable</strong> &mdash; verify the <code>network</code> add-on is installed and enabled; the Options CA status and API <code>status.tlsAvailable/tlsError</code> show details. Export ZAP CA and import it into the client trust store.</li>
+<li><strong>No HTTP in History</strong> &mdash; ensure Inspect mode, Feed History enabled, plaintext HTTP/1.x (not HTTP/2/WebSocket), and the stream was not passed through.</li>
+<li><strong>Restricted network</strong> &mdash; configure an upstream HTTP CONNECT or SOCKS5 proxy under Options &rarr; Upstream proxy chaining so target hostnames are resolved upstream and traffic follows the allowed egress path.</li>
+</ul>
+
+<h2>Support and License</h2>
+<p>Project: <a href="https://github.com/crimsonwall/crimsonsocks">github.com/crimsonwall/crimsonsocks</a>. Copyright 2026 CrimsonWall. Licensed under the Apache License, Version 2.0.</p>
+</body>
+</html>
