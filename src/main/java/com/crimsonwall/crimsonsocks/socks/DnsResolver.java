@@ -263,6 +263,10 @@ public final class DnsResolver {
                 SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
                 SSLSocket ssl = (SSLSocket) factory.createSocket(socket, serverHost, port, true);
                 ssl.setSoTimeout(timeoutMs);
+                // Check that the certificate matches the DNS server name.
+                javax.net.ssl.SSLParameters parameters = ssl.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(parameters);
                 ssl.startHandshake();
                 target = ssl;
             }

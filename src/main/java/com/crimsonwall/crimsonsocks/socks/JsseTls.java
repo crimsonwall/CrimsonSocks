@@ -5,6 +5,7 @@
  */
 package com.crimsonwall.crimsonsocks.socks;
 
+import com.crimsonwall.crimsonsocks.cert.ZapCertProvider;
 import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -54,15 +55,14 @@ public final class JsseTls {
             int port) throws Exception {
         SSLSocketFactory factory = socketFactory(param);
         SSLSocket ssl = (SSLSocket) factory.createSocket(socket, host, port, true);
-        List<String> protocols = new ArrayList<>();
-        if ("TLSv1.1".equals(param.getTlsMinVersion())) {
-            protocols.add("TLSv1.1");
+        ssl.setEnabledProtocols(ZapCertProvider.enabledProtocols(
+                param.getTlsMinVersion(), param.getTlsMaxVersion()));
+        if (!"TRUST_ALL".equals(param.getTlsTrustMode())) {
+            // Check that the certificate matches the host name.
+            javax.net.ssl.SSLParameters parameters = ssl.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            ssl.setSSLParameters(parameters);
         }
-        protocols.add("TLSv1.2");
-        if (!"TLSv1.2".equals(param.getTlsMaxVersion())) {
-            protocols.add("TLSv1.3");
-        }
-        ssl.setEnabledProtocols(protocols.toArray(new String[0]));
         return ssl;
     }
 
@@ -108,8 +108,18 @@ public final class JsseTls {
     }
 
     private static KeyManager[] keyManagers(CrimsonSocksParam param) throws Exception {
-        String certPath = param.getTlsClientCertPath();
-        String keyPath = param.getTlsClientKeyPath();
+        KeyManagerFactory factory = keyManagerFactory(param.getTlsClientCertPath(),
+                param.getTlsClientKeyPath(), param.getTlsClientKeyPassword());
+        return factory == null ? null : factory.getKeyManagers();
+    }
+
+    /**
+     * Loads a client certificate from PEM or PKCS#12 files.
+     *
+     * @return the factory, or {@code null} if no client certificate is configured
+     */
+    public static KeyManagerFactory keyManagerFactory(String certPath, String keyPath,
+            String keyPassword) throws Exception {
         if (certPath == null || certPath.isEmpty() || keyPath == null || keyPath.isEmpty()) {
             return null;
         }
@@ -119,8 +129,7 @@ public final class JsseTls {
             throw new IOException("Client certificate or key file not found");
         }
         KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
-        String password = param.getTlsClientKeyPassword() == null
-                ? "" : param.getTlsClientKeyPassword();
+        String password = keyPassword == null ? "" : keyPassword;
         ks.load(null, null);
         String lower = certPath.toLowerCase(java.util.Locale.ROOT);
         if (lower.endsWith(".p12") || lower.endsWith(".pfx")) {
@@ -164,7 +173,7 @@ public final class JsseTls {
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(
                 KeyManagerFactory.getDefaultAlgorithm());
         kmf.init(ks, password.toCharArray());
-        return kmf.getKeyManagers();
+        return kmf;
     }
 
     private static PrivateKey parsePrivateKey(String pem) throws Exception {

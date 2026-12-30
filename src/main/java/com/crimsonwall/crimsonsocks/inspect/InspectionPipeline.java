@@ -45,7 +45,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.SSLSession;
 import org.apache.logging.log4j.LogManager;
@@ -117,6 +116,15 @@ public class InspectionPipeline {
             this.host = session.getTarget() != null
                     ? session.getTarget().getHostString() : "unknown";
             this.http1Reassembler = new HttpReassembler(host, this::onHttp1Exchange);
+        }
+
+        /** A rule overrides the global TLS interception setting. */
+        boolean wantsMitm() {
+            String policy = session.getTlsPolicy();
+            if (HostRule.TLS_NO_MITM.equals(policy)) {
+                return false;
+            }
+            return param.isTlsInterception() || HostRule.TLS_MITM.equals(policy);
         }
 
         private String scheme() {
@@ -291,8 +299,11 @@ public class InspectionPipeline {
         private enum SniffState {
             UNDECIDED,
             RAW,
+            WAIT_UPSTREAM,
             TLS
         }
+
+        private static final int MAX_HELD_BYTES = 64 * 1024;
 
         private final InspectionState state;
         private final boolean isClientSide;
@@ -303,8 +314,7 @@ public class InspectionPipeline {
         InspectionHandler(InspectionState state, boolean isClientSide) {
             this.state = state;
             this.isClientSide = isClientSide;
-            this.sniffState = isClientSide && state.param.isTlsInterception()
-                    && !HostRule.TLS_NO_MITM.equals(state.session.getTlsPolicy())
+            this.sniffState = isClientSide && state.wantsMitm()
                     ? SniffState.UNDECIDED : SniffState.RAW;
         }
 
@@ -326,9 +336,20 @@ public class InspectionPipeline {
                 handleSniffing(ctx, buf);
                 return;
             }
+            if (sniffState == SniffState.WAIT_UPSTREAM) {
+                if (sniffBuffer.size() + buf.readableBytes() > MAX_HELD_BYTES) {
+                    buf.release();
+                    state.fail("Too much client data before the TLS handshake");
+                    return;
+                }
+                byte[] held = new byte[buf.readableBytes()];
+                buf.readBytes(held);
+                buf.release();
+                sniffBuffer.writeBytes(held);
+                return;
+            }
             if (isClientSide && sniffState == SniffState.RAW && !state.tlsActive
-                    && state.param.isTlsInterception()
-                    && !HostRule.TLS_NO_MITM.equals(state.session.getTlsPolicy())
+                    && state.wantsMitm()
                     && buf.isReadable() && buf.getUnsignedByte(buf.readerIndex()) == 22) {
                 sniffState = SniffState.UNDECIDED;
                 sniffBuffer.reset();
@@ -410,8 +431,10 @@ public class InspectionPipeline {
             }
             if (sni != null && state.server != null) {
                 SocksServer.Routing sniRouting = state.server.resolveRouting(sni);
-                if (sniRouting.getMode() == StreamSession.Mode.PASS_THROUGH
-                        || HostRule.TLS_NO_MITM.equals(sniRouting.getTlsMode())) {
+                // Only a matching rule overrides the decision for the target address.
+                if (sniRouting.getRuleName() != null
+                        && (sniRouting.getMode() == StreamSession.Mode.PASS_THROUGH
+                                || HostRule.TLS_NO_MITM.equals(sniRouting.getTlsMode()))) {
                     state.session.setDetectedProtocol("TLS (MITM bypassed for SNI)");
                     forwardRaw(ctx, concat(clientHello, leftover));
                     return;
@@ -430,9 +453,10 @@ public class InspectionPipeline {
                     clientHello, 0, clientHello.length);
             List<String> alpnProtocols = chooseAlpnProtocols(
                     offeredAlpn, state.param.getTlsAlpnMode());
-            SslContext serverCtx = provider.getServerSslContext(hostForCert, alpnProtocols);
+            // Mint the certificate now. A failure still lets us relay the raw bytes.
+            SslContext probeCtx = provider.getServerSslContext(hostForCert);
             SslContext clientCtx = provider.getClientSslContext(alpnProtocols);
-            if (serverCtx == null || clientCtx == null) {
+            if (probeCtx == null || clientCtx == null) {
                 LOGGER.debug("Could not create SSL contexts; relaying raw");
                 state.session.setDetectedProtocol("TLS (not intercepted)");
                 forwardRaw(ctx, concat(clientHello, leftover));
@@ -440,21 +464,21 @@ public class InspectionPipeline {
             }
 
             try {
-                SslHandler serverSsl = serverCtx.newHandler(state.client.alloc());
                 int targetPort = state.session.getTarget() != null
                         ? state.session.getTarget().getPort() : 443;
                 String upstreamHost = state.param.getUpstreamSniOverride();
                 if (upstreamHost == null || upstreamHost.isEmpty()) {
                     upstreamHost = hostForCert;
                 }
-                SslHandler clientSsl = clientCtx.newHandler(
-                        state.upstream.alloc(), upstreamHost, targetPort);
+                SslHandler clientSsl = provider.newClientHandler(
+                        clientCtx, state.upstream.alloc(), upstreamHost, targetPort);
                 int timeout = Math.max(500, state.param.getHandshakeTimeoutMs());
-                serverSsl.setHandshakeTimeoutMillis(timeout);
                 clientSsl.setHandshakeTimeoutMillis(timeout);
 
-                sniffState = SniffState.TLS;
+                // Hold client bytes until the upstream handshake selects the protocol.
+                sniffState = SniffState.WAIT_UPSTREAM;
                 sniffBuffer.reset();
+                sniffBuffer.writeBytes(concat(clientHello, leftover));
                 state.tlsActive = true;
                 state.session.setMode(StreamSession.Mode.INSPECT_TLS);
                 if (sni != null) {
@@ -466,48 +490,71 @@ public class InspectionPipeline {
                 }
                 state.session.setDetectedProtocol("TLS");
 
-                // Important pipeline ordering: SSL handlers are first so raw socket bytes flow
-                // through them and decrypted/plaintext bytes flow through our inspect handlers.
-                state.upstream.pipeline().addFirst("sslClient", clientSsl);
-                state.client.pipeline().addFirst("sslServer", serverSsl);
-
-                // Allow handshake records to flow; switch back to read-driven after handshake.
-                state.client.config().setAutoRead(true);
-                state.upstream.config().setAutoRead(true);
-
-                AtomicInteger remaining = new AtomicInteger(2);
-                AtomicBoolean failed = new AtomicBoolean(false);
-                serverSsl.handshakeFuture().addListener(f -> {
-                    if (f.isSuccess()) {
-                        if (remaining.decrementAndGet() == 0 && !failed.get()) {
-                            onHandshakeComplete(serverSsl, clientSsl, sni);
-                        }
-                    } else if (failed.compareAndSet(false, true)) {
-                        state.fail("TLS handshake failed: " + describeCause(f.cause()));
-                    }
-                });
                 clientSsl.handshakeFuture().addListener(f -> {
                     if (f.isSuccess()) {
-                        if (remaining.decrementAndGet() == 0 && !failed.get()) {
-                            onHandshakeComplete(serverSsl, clientSsl, sni);
-                        }
-                    } else if (failed.compareAndSet(false, true)) {
+                        startClientTls(provider, hostForCert, clientSsl, timeout, sni);
+                    } else {
                         state.fail("Upstream TLS handshake failed: " + describeCause(f.cause()));
                     }
                 });
-
-                // Feed the buffered ClientHello through the pipeline head (sslServer).
-                state.client.pipeline().fireChannelRead(Unpooled.wrappedBuffer(clientHello));
-                if (leftover.length > 0) {
-                    state.client.pipeline().fireChannelRead(Unpooled.wrappedBuffer(leftover));
+                // The TLS handler must be nearest to the socket, but behind any proxy TLS layer.
+                if (state.upstream.pipeline().get("proxySsl") != null) {
+                    state.upstream.pipeline().addAfter("proxySsl", "sslClient", clientSsl);
+                } else {
+                    state.upstream.pipeline().addFirst("sslClient", clientSsl);
                 }
+                state.upstream.config().setAutoRead(true);
                 state.server.updateSession(state.session);
             } catch (RuntimeException e) {
                 LOGGER.warn("Failed to install TLS MITM for session {}: {}",
                         state.session.getId(), e.toString());
-                state.session.setMode(StreamSession.Mode.INSPECT);
-                state.session.setDetectedProtocol("TLS (not intercepted)");
-                forwardRaw(ctx, concat(clientHello, leftover));
+                state.fail("TLS interception failed: " + describeCause(e));
+            }
+        }
+
+        /** Starts the client handshake and offers only the protocol that upstream selected. */
+        private void startClientTls(ZapCertProvider provider, String hostForCert,
+                SslHandler clientSsl, int timeout, String sni) {
+            if (state.closed.get()) {
+                return;
+            }
+            try {
+                state.upstream.config().setAutoRead(false);
+                String selected = clientSsl.engine().getApplicationProtocol();
+                SslContext serverCtx = provider.getServerSslContext(hostForCert,
+                        selected == null || selected.isEmpty()
+                                ? Collections.emptyList()
+                                : Collections.singletonList(selected));
+                if (serverCtx == null) {
+                    state.fail("TLS certificate unavailable: " + provider.getLastError());
+                    return;
+                }
+                SslHandler serverSsl = serverCtx.newHandler(state.client.alloc());
+                serverSsl.setHandshakeTimeoutMillis(timeout);
+                // Activate HTTP/2 before the first client byte reaches the parser.
+                if ("h2".equals(selected)) {
+                    state.activateHttp2();
+                }
+                serverSsl.handshakeFuture().addListener(f -> {
+                    if (f.isSuccess()) {
+                        onHandshakeComplete(serverSsl, clientSsl, sni);
+                    } else {
+                        state.fail("TLS handshake failed: " + describeCause(f.cause()));
+                    }
+                });
+                state.client.pipeline().addFirst("sslServer", serverSsl);
+                byte[] held = sniffBuffer.toByteArray();
+                sniffBuffer.reset();
+                sniffState = SniffState.TLS;
+                state.client.config().setAutoRead(true);
+                // Feed the held bytes through the pipeline head, then let sslServer flush.
+                state.client.pipeline().fireChannelRead(Unpooled.wrappedBuffer(held));
+                state.client.pipeline().fireChannelReadComplete();
+                state.server.updateSession(state.session);
+            } catch (RuntimeException e) {
+                LOGGER.warn("Failed to start client TLS for session {}: {}",
+                        state.session.getId(), e.toString());
+                state.fail("TLS interception failed: " + describeCause(e));
             }
         }
 
@@ -515,17 +562,15 @@ public class InspectionPipeline {
             if (offered == null || offered.isEmpty()) {
                 return Collections.emptyList();
             }
-            boolean preferH1 = "HTTP1_1".equals(mode);
-            if (!preferH1 && offered.contains("h2")) {
-                if ("HTTP2".equals(mode)) {
-                    return Collections.singletonList("h2");
-                }
+            boolean h2 = offered.contains("h2") && !"HTTP1_1".equals(mode);
+            boolean h1 = offered.contains("http/1.1") && !(h2 && "HTTP2".equals(mode));
+            if (h2 && h1) {
                 return Arrays.asList("h2", "http/1.1");
             }
-            if (offered.contains("http/1.1")) {
-                return Collections.singletonList("http/1.1");
+            if (h2) {
+                return Collections.singletonList("h2");
             }
-            return Collections.emptyList();
+            return h1 ? Collections.singletonList("http/1.1") : Collections.emptyList();
         }
 
         private void onHandshakeComplete(SslHandler serverSsl, SslHandler clientSsl, String sni) {
@@ -557,9 +602,7 @@ public class InspectionPipeline {
             } catch (RuntimeException e) {
                 LOGGER.debug("Could not read TLS session metadata", e);
             }
-            if ("h2".equals(clientProtocol)) {
-                state.activateHttp2();
-            } else {
+            if (!"h2".equals(clientProtocol)) {
                 String existing = state.session.getDetectedProtocol();
                 boolean plainTls = existing == null || "TCP".equals(existing)
                         || "TLS".equals(existing) || existing.startsWith("HTTP");

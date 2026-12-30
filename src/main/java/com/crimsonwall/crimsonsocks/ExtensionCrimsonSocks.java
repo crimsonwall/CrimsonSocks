@@ -361,7 +361,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         try {
             Object extNetwork = Control.getSingleton()
                     .getExtensionLoader()
-                    .getExtension("org.zaproxy.addon.network.ExtensionNetwork");
+                    .getExtensionByClassName("org.zaproxy.addon.network.ExtensionNetwork");
             if (extNetwork == null) {
                 throw new IllegalStateException("ZAP network add-on is not available");
             }

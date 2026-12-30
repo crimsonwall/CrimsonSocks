@@ -19,13 +19,17 @@ package com.crimsonwall.crimsonsocks.cert;
 
 import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import com.crimsonwall.crimsonsocks.inspect.TlsInterceptor;
+import com.crimsonwall.crimsonsocks.socks.JsseTls;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.security.KeyStore;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -33,7 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLParameters;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.control.Control;
@@ -55,6 +59,9 @@ public class ZapCertProvider {
     private volatile Object certService;
     private volatile Method createCertMethod;
     private volatile Constructor<?> certDataConstructor;
+    private volatile char[] keyPassphrase;
+    // Key store that built each cached server context. A new root CA gives a new key store.
+    private final Map<String, KeyStore> serverKeyStores = new HashMap<>();
     private volatile boolean initialised;
     private volatile String lastError;
     private volatile Function<String, SslContext> serverContextOverride;
@@ -123,16 +130,7 @@ public class ZapCertProvider {
     }
 
     private String[] protocols() {
-        java.util.List<String> list = new java.util.ArrayList<>();
-        if ("TLSv1.1".equals(minTlsVersion) || "TLSv1.1".equals(maxTlsVersion)) {
-            list.add("TLSv1.1");
-        }
-        list.add("TLSv1.2");
-        list.add("TLSv1.3");
-        if ("TLSv1.2".equals(maxTlsVersion)) {
-            list.remove("TLSv1.3");
-        }
-        return list.toArray(new String[0]);
+        return enabledProtocols(minTlsVersion, maxTlsVersion);
     }
 
     /**
@@ -146,9 +144,25 @@ public class ZapCertProvider {
         }
         lastError = null;
         try {
+            // ZAP names this extension by its simple class name, so look it up by class name.
             Object extNetwork = Control.getSingleton()
                     .getExtensionLoader()
-                    .getExtension("org.zaproxy.addon.network.ExtensionNetwork");
+                    .getExtensionByClassName("org.zaproxy.addon.network.ExtensionNetwork");
+            return initialize(extNetwork);
+        } catch (Exception | LinkageError e) {
+            return initFailed(e);
+        }
+    }
+
+    /**
+     * Binds the certificate service of the given network extension.
+     *
+     * @param extNetwork the network extension, or {@code null} if it is not installed
+     * @return true if the provider is ready to mint certificates
+     */
+    synchronized boolean initialize(Object extNetwork) {
+        lastError = null;
+        try {
             if (extNetwork == null) {
                 lastError = "ZAP network add-on is not available";
                 return false;
@@ -163,7 +177,16 @@ public class ZapCertProvider {
             Class<?> certDataClass = Class.forName(
                     "org.zaproxy.addon.network.internal.cert.CertData");
             Constructor<?> ctor = certDataClass.getConstructor(String.class);
-            Method createMethod = service.getClass().getMethod("createCertificate", certDataClass);
+            // The service class is not public. Take the method from the public interface.
+            Method createMethod = Class.forName(
+                    "org.zaproxy.addon.network.internal.cert.ServerCertificateService")
+                    .getMethod("createCertificate", certDataClass);
+            // The network add-on protects the leaf key store with its own pass phrase.
+            char[] passphrase = (char[]) Class.forName(
+                    "org.zaproxy.addon.network.internal.cert.CertificateUtils")
+                    .getMethod("getPassphrase")
+                    .invoke(null);
+            this.keyPassphrase = passphrase;
             this.certService = service;
             this.certDataConstructor = ctor;
             this.createCertMethod = createMethod;
@@ -171,11 +194,15 @@ public class ZapCertProvider {
             LOGGER.info("ZAP certificate service initialised");
             return true;
         } catch (Exception | LinkageError e) {
-            lastError = e.getClass().getSimpleName() + ": "
-                    + (e.getMessage() != null ? e.getMessage() : "failed");
-            LOGGER.warn("Failed to initialise ZAP certificate service: {}", lastError);
-            return false;
+            return initFailed(e);
         }
+    }
+
+    private boolean initFailed(Throwable e) {
+        lastError = e.getClass().getSimpleName() + ": "
+                + (e.getMessage() != null ? e.getMessage() : "failed");
+        LOGGER.warn("Failed to initialise ZAP certificate service: {}", lastError);
+        return false;
     }
 
     public boolean isAvailable() {
@@ -220,10 +247,6 @@ public class ZapCertProvider {
         }
         List<String> protocols = alpnProtocols != null ? alpnProtocols : Collections.emptyList();
         String cacheKey = host + "|" + String.join(",", protocols);
-        SslContext cached = serverSslCache.get(cacheKey);
-        if (cached != null) {
-            return cached;
-        }
         try {
             Object service = certService;
             Method createMethod = createCertMethod;
@@ -231,20 +254,20 @@ public class ZapCertProvider {
             if (service == null || createMethod == null || ctor == null) {
                 return null;
             }
-            Object certData = ctor.newInstance(host);
-            Object result = createMethod.invoke(service, certData);
+            // The network add-on caches key stores, so this call is cheap for a known host.
+            Object result = createMethod.invoke(service, createCertData(ctor, host));
             if (!(result instanceof KeyStore)) {
                 lastError = "Certificate service did not return a KeyStore";
                 return null;
             }
             KeyStore ks = (KeyStore) result;
+            SslContext cached = serverSslCache.get(cacheKey);
+            if (cached != null && serverKeyStores.get(cacheKey) == ks) {
+                return cached;
+            }
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(
                     KeyManagerFactory.getDefaultAlgorithm());
-            try {
-                kmf.init(ks, new char[0]);
-            } catch (Exception e) {
-                kmf.init(ks, null);
-            }
+            kmf.init(ks, keyPassphrase);
             SslContextBuilder builder = SslContextBuilder.forServer(kmf)
                     .protocols(protocols());
             if (!protocols.isEmpty()) {
@@ -256,6 +279,8 @@ public class ZapCertProvider {
             }
             SslContext sslCtx = builder.build();
             serverSslCache.put(cacheKey, sslCtx);
+            serverKeyStores.put(cacheKey, ks);
+            serverKeyStores.keySet().retainAll(serverSslCache.keySet());
             LOGGER.debug("Created server SSL context for {} (ALPN={})", host, protocols);
             return sslCtx;
         } catch (Exception e) {
@@ -263,6 +288,53 @@ public class ZapCertProvider {
             LOGGER.warn(lastError, e);
             return null;
         }
+    }
+
+    /** Builds the certificate request. An IP address also needs an IP subject name. */
+    private static Object createCertData(Constructor<?> ctor, String host) throws Exception {
+        Object certData = ctor.newInstance(host);
+        if (host.indexOf(':') >= 0 || host.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+            Class<?> nameClass = Class.forName(
+                    "org.zaproxy.addon.network.internal.cert.CertData$Name");
+            int ipType = nameClass.getField("IP_ADDRESS").getInt(null);
+            Object name = nameClass.getConstructor(int.class, String.class)
+                    .newInstance(ipType, host);
+            certData.getClass().getMethod("addSubjectAlternativeName", nameClass)
+                    .invoke(certData, name);
+        }
+        return certData;
+    }
+
+    /**
+     * Creates a client handler. It checks the host name unless the user trusts all certificates.
+     */
+    public SslHandler newClientHandler(SslContext context, ByteBufAllocator alloc, String host,
+            int port) {
+        SslHandler handler = context.newHandler(alloc, host, port);
+        if (!"TRUST_ALL".equals(trustMode)) {
+            SSLParameters parameters = handler.engine().getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            handler.engine().setSSLParameters(parameters);
+        }
+        return handler;
+    }
+
+    /** Returns the TLS versions that the two limits allow. */
+    public static String[] enabledProtocols(String min, String max) {
+        List<String> list = new ArrayList<>();
+        if ("TLSv1.1".equals(min) || "TLSv1.1".equals(max)) {
+            list.add("TLSv1.1");
+        }
+        if (!"TLSv1.3".equals(min)) {
+            list.add("TLSv1.2");
+        }
+        if (!"TLSv1.2".equals(max)) {
+            list.add("TLSv1.3");
+        }
+        if (list.isEmpty()) {
+            list.add("TLSv1.2");
+        }
+        return list.toArray(new String[0]);
     }
 
     private static String normalizeHost(String hostname) {
@@ -316,16 +388,11 @@ public class ZapCertProvider {
                 }
                 builder.trustManager(caFile);
             } // SYSTEM: use default JDK trust store
-            if (clientCertPath != null && !clientCertPath.isEmpty()
-                    && clientKeyPath != null && !clientKeyPath.isEmpty()) {
-                java.io.File certFile = new java.io.File(clientCertPath);
-                java.io.File keyFile = new java.io.File(clientKeyPath);
-                if (!certFile.isFile() || !keyFile.isFile()) {
-                    lastError = "Client certificate or key file not found";
-                    return null;
-                }
-                builder.keyManager(certFile, keyFile,
-                        clientKeyPassword != null ? clientKeyPassword : "");
+            // Use the same loader as probe and replay. It reads PEM and PKCS#12 files.
+            KeyManagerFactory clientKeys = JsseTls.keyManagerFactory(
+                    clientCertPath, clientKeyPath, clientKeyPassword);
+            if (clientKeys != null) {
+                builder.keyManager(clientKeys);
             }
             if (!protocols.isEmpty()) {
                 builder.applicationProtocolConfig(new ApplicationProtocolConfig(
@@ -337,7 +404,7 @@ public class ZapCertProvider {
             local = builder.build();
             clientSslCache.put(cacheKey, local);
             return local;
-        } catch (SSLException e) {
+        } catch (Exception e) {
             lastError = "Failed to create client SSL context: " + e.getMessage();
             LOGGER.error(lastError, e);
             return null;
@@ -347,6 +414,7 @@ public class ZapCertProvider {
     /** Clears cached SSL contexts (e.g. after CA change or on unload). */
     public synchronized void clearCache() {
         serverSslCache.clear();
+        serverKeyStores.clear();
         clientSslCache.clear();
     }
 }

@@ -332,7 +332,8 @@ public final class UpstreamConnector {
                     bootstrap.handler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
-                            SslHandler ssl = tlsContext.newHandler(ch.alloc(), sni, proxyPort);
+                            SslHandler ssl = ZapCertProvider.getInstance()
+                                    .newClientHandler(tlsContext, ch.alloc(), sni, proxyPort);
                             ch.pipeline().addLast("proxySsl", ssl);
                             ch.pipeline().addLast(handler);
                         }

@@ -146,7 +146,8 @@ public class HostRule {
                 currentPattern = pattern;
             }
             try {
-                compiledPattern = Pattern.compile(currentPattern);
+                // Host names do not depend on letter case.
+                compiledPattern = Pattern.compile(currentPattern, Pattern.CASE_INSENSITIVE);
                 return compiledPattern;
             } catch (RuntimeException e) {
                 return null;

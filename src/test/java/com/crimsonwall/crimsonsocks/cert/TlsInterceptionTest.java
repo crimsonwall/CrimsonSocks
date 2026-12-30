@@ -1,0 +1,273 @@
+/*
+ * CrimsonSocks - SOCKS5 proxy server for ZAP.
+ *
+ * Renico Koen / Crimson Wall / 2026.
+ */
+package com.crimsonwall.crimsonsocks.cert;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
+import com.crimsonwall.crimsonsocks.socks.SocksServer;
+import com.crimsonwall.crimsonsocks.socks.StreamSession;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
+import java.util.List;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.zaproxy.addon.network.FakeExtensionNetwork;
+import org.zaproxy.addon.network.internal.cert.CertData;
+import org.zaproxy.addon.network.internal.cert.CertificateUtils;
+
+/** Runs a client, the SOCKS server and a TLS server on loopback. */
+@Timeout(60)
+class TlsInterceptionTest {
+
+    private final FakeExtensionNetwork network = new FakeExtensionNetwork();
+    private SocksServer server;
+    private CrimsonSocksParam param;
+
+    @BeforeEach
+    void start() throws Exception {
+        ZapCertProvider.reset();
+        assertTrue(ZapCertProvider.getInstance().initialize(network),
+                ZapCertProvider.getInstance().getLastError());
+        param = new CrimsonSocksParam();
+        param.setTlsInterception(true);
+        param.setFeedHistory(false);
+        try (ServerSocket free = new ServerSocket(0)) {
+            param.setPort(free.getLocalPort());
+        }
+        server = new SocksServer(param);
+        server.start();
+    }
+
+    @AfterEach
+    void stop() {
+        server.stop();
+        server.shutdownResolver();
+        ZapCertProvider.reset();
+    }
+
+    @Test
+    void mintsALeafContextFromThePackagePrivateService() {
+        assertNotNull(ZapCertProvider.getInstance().getServerSslContext("www.crimsonwall.com"),
+                ZapCertProvider.getInstance().getLastError());
+    }
+
+    @Test
+    void asksForAnIpSubjectNameForAnIpTarget() {
+        ZapCertProvider.getInstance().getServerSslContext("127.0.0.1");
+        CertData.Name[] names = network.lastRequest.getSubjectAlternativeNames();
+        assertEquals(CertData.Name.IP_ADDRESS, names[names.length - 1].getType());
+    }
+
+    @Test
+    void checksTheHostNameUnlessTheUserTrustsAll() throws Exception {
+        ZapCertProvider provider = ZapCertProvider.getInstance();
+        param.setTlsTrustMode("SYSTEM");
+        provider.configureClientTls(param);
+        var handler = provider.newClientHandler(provider.getClientSslContext(),
+                io.netty.buffer.UnpooledByteBufAllocator.DEFAULT, "crimsonwall.com", 443);
+        assertEquals("HTTPS",
+                handler.engine().getSSLParameters().getEndpointIdentificationAlgorithm());
+        io.netty.util.ReferenceCountUtil.release(handler.engine());
+    }
+
+    @Test
+    void capturesHttp2WhenTheUpstreamHandshakeIsSlow() throws Exception {
+        try (Upstream upstream = new Upstream(new String[] {"h2", "http/1.1"}, 300)) {
+            try (SSLSocket client = connect(upstream.port(), "h2", "http/1.1")) {
+                assertEquals("h2", client.getApplicationProtocol());
+                client.getOutputStream().write(h2Request());
+                client.getOutputStream().flush();
+                StreamSession session = awaitExchange();
+                assertTrue(session.getHttpExchanges().get(0).getRequestText()
+                        .startsWith("GET /CW-h2 HTTP/1.1"));
+                assertTrue(session.getHttpExchanges().get(0).getResponseText()
+                        .endsWith("CW-h2-body"));
+            }
+        }
+    }
+
+    @Test
+    void offersOnlyHttp11WhenTheUpstreamHasNoHttp2() throws Exception {
+        for (String[] upstreamAlpn : new String[][] {{"http/1.1"}, {}}) {
+            server.clearHistory();
+            try (Upstream upstream = new Upstream(upstreamAlpn, 100)) {
+                try (SSLSocket client = connect(upstream.port(), "h2", "http/1.1")) {
+                    assertTrue(!"h2".equals(client.getApplicationProtocol()));
+                    client.getOutputStream().write(
+                            ("GET /CW-h1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                    client.getOutputStream().flush();
+                    StreamSession session = awaitExchange();
+                    assertTrue(session.getHttpExchanges().get(0).getResponseText()
+                            .endsWith("CW-h1-body"));
+                }
+            }
+            server.disconnectAll();
+        }
+    }
+
+    private StreamSession awaitExchange() throws Exception {
+        long end = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < end) {
+            for (StreamSession session : server.getAllSessions()) {
+                if (!session.getHttpExchanges().isEmpty()) {
+                    return session;
+                }
+            }
+            Thread.sleep(20);
+        }
+        List<StreamSession> all = server.getAllSessions();
+        throw new AssertionError("No exchange captured: "
+                + (all.isEmpty() ? "no session" : all.get(0).getError()));
+    }
+
+    /** Opens a SOCKS5 tunnel to the upstream and starts TLS inside it. */
+    private SSLSocket connect(int upstreamPort, String... alpn) throws Exception {
+        Socket socket = new Socket(InetAddress.getLoopbackAddress(), param.getPort());
+        socket.setSoTimeout(10_000);
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        OutputStream out = socket.getOutputStream();
+        out.write(new byte[] {5, 1, 0});
+        in.readFully(new byte[2]);
+        out.write(new byte[] {5, 1, 0, 1, 127, 0, 0, 1,
+                (byte) (upstreamPort >> 8), (byte) upstreamPort});
+        in.readFully(new byte[10]);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, new TrustManager[] {new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String type) {}
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String type) {}
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, null);
+        SSLSocket tls = (SSLSocket) context.getSocketFactory()
+                .createSocket(socket, "localhost", upstreamPort, true);
+        SSLParameters parameters = tls.getSSLParameters();
+        parameters.setApplicationProtocols(alpn);
+        tls.setSSLParameters(parameters);
+        tls.startHandshake();
+        return tls;
+    }
+
+    private static byte[] frame(int type, int flags, int stream, byte[] payload) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(payload.length >> 16);
+        out.write(payload.length >> 8);
+        out.write(payload.length);
+        out.write(type);
+        out.write(flags);
+        out.writeBytes(new byte[] {0, 0, 0, (byte) stream});
+        out.writeBytes(payload);
+        return out.toByteArray();
+    }
+
+    private static byte[] headers(String... pairs) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (int i = 0; i < pairs.length; i += 2) {
+            out.write(0);
+            out.write(pairs[i].length());
+            out.writeBytes(pairs[i].getBytes(StandardCharsets.US_ASCII));
+            out.write(pairs[i + 1].length());
+            out.writeBytes(pairs[i + 1].getBytes(StandardCharsets.US_ASCII));
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] h2Request() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        out.writeBytes(frame(4, 0, 0, new byte[0]));
+        out.writeBytes(frame(1, 5, 1, headers(":method", "GET", ":path", "/CW-h2",
+                ":scheme", "https", ":authority", "localhost")));
+        return out.toByteArray();
+    }
+
+    /** A TLS server that answers one request after a delayed handshake. */
+    private static final class Upstream implements AutoCloseable {
+        private final ServerSocket listener = new ServerSocket(0);
+
+        Upstream(String[] alpn, int delayMs) throws Exception {
+            KeyManagerFactory keys = KeyManagerFactory.getInstance(
+                    KeyManagerFactory.getDefaultAlgorithm());
+            keys.init(FakeExtensionNetwork.keyStore("localhost"),
+                    CertificateUtils.getPassphrase());
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(keys.getKeyManagers(), null, null);
+            Thread thread = new Thread(() -> {
+                try (Socket raw = listener.accept()) {
+                    Thread.sleep(delayMs);
+                    SSLSocket tls = (SSLSocket) context.getSocketFactory()
+                            .createSocket(raw, null, raw.getPort(), true);
+                    tls.setUseClientMode(false);
+                    SSLParameters parameters = tls.getSSLParameters();
+                    parameters.setApplicationProtocols(alpn);
+                    tls.setSSLParameters(parameters);
+                    tls.startHandshake();
+                    InputStream in = tls.getInputStream();
+                    OutputStream out = tls.getOutputStream();
+                    byte[] buffer = new byte[4096];
+                    ByteArrayOutputStream seen = new ByteArrayOutputStream();
+                    boolean h2 = "h2".equals(tls.getApplicationProtocol());
+                    String marker = h2 ? "localhost" : "\r\n\r\n";
+                    int n;
+                    while (!seen.toString(StandardCharsets.ISO_8859_1).contains(marker)
+                            && (n = in.read(buffer)) > 0) {
+                        seen.write(buffer, 0, n);
+                    }
+                    if (h2) {
+                        out.write(frame(4, 0, 0, new byte[0]));
+                        out.write(frame(1, 4, 1, headers(":status", "200")));
+                        out.write(frame(0, 1, 1,
+                                "CW-h2-body".getBytes(StandardCharsets.US_ASCII)));
+                    } else {
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nCW-h1-body")
+                                .getBytes(StandardCharsets.US_ASCII));
+                    }
+                    out.flush();
+                    while (in.read(buffer) > 0) {
+                        // Keep the connection open until the peer closes it.
+                    }
+                } catch (Exception e) {
+                    // The test fails when no exchange arrives.
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        int port() {
+            return listener.getLocalPort();
+        }
+
+        @Override
+        public void close() throws Exception {
+            listener.close();
+        }
+    }
+}

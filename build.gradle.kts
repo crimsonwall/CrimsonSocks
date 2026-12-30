@@ -87,6 +87,11 @@ dependencies {
     compileOnly(files(automationAddonJar))
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    // The network add-on gives these at run time. The tests need them on their class path.
+    testImplementation(libs.netty.handler)
+    testImplementation(libs.netty.codec)
+    testImplementation(libs.netty.codec.http2)
+    testImplementation(libs.zap)
 }
 
 tasks.test {
