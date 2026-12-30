@@ -60,6 +60,9 @@ public final class UpstreamConnector {
         void onSuccess(Channel upstreamChannel, InetSocketAddress resolvedTarget);
 
         void onFailure(Throwable cause, Socks5CommandStatus status);
+
+        /** Gives the selected route, before the connection starts. */
+        default void onRoute(String description) {}
     }
 
     private UpstreamConnector() {
@@ -77,13 +80,24 @@ public final class UpstreamConnector {
                     Socks5CommandStatus.ADDRESS_UNSUPPORTED);
             return;
         }
-        EgressRoute route;
-        try {
-            route = EgressRoute.fromConfig(param, ruleRoute, targetHost, targetPort);
-        } catch (RuntimeException e) {
-            callback.onFailure(e, Socks5CommandStatus.FAILURE);
-            return;
-        }
+        // PAC and system proxy lookup can block, so do not run them on the event loop.
+        CompletableFuture
+                .supplyAsync(() -> EgressRoute.fromConfig(param, ruleRoute, targetHost, targetPort),
+                        server.getResolverExecutor())
+                .whenComplete((route, error) -> clientChannel.eventLoop().execute(() -> {
+                    if (error != null) {
+                        callback.onFailure(unwrap(error), Socks5CommandStatus.FAILURE);
+                        return;
+                    }
+                    callback.onRoute(route.getDescription());
+                    connectRoute(clientChannel, server, param, targetHost, targetPort, route,
+                            callback);
+                }));
+    }
+
+    private static void connectRoute(Channel clientChannel, SocksServer server,
+            CrimsonSocksParam param, String targetHost, int targetPort, EgressRoute route,
+            Callback callback) {
         List<EgressRoute.Hop> hops = route.getHops();
         for (int i = 1; i < hops.size(); i++) {
             if (hops.get(i).getType() == EgressRoute.HopType.HTTPS) {

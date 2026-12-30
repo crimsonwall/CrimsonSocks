@@ -20,6 +20,7 @@ package com.crimsonwall.crimsonsocks;
 import com.crimsonwall.crimsonsocks.api.CrimsonSocksAPI;
 import com.crimsonwall.crimsonsocks.cert.ZapCertProvider;
 import com.crimsonwall.crimsonsocks.inspect.HistoryPublisher;
+import com.crimsonwall.crimsonsocks.socks.DnsResolver;
 import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import com.crimsonwall.crimsonsocks.config.HostRule;
 import com.crimsonwall.crimsonsocks.config.HostRuleStorage;
@@ -31,7 +32,6 @@ import com.crimsonwall.crimsonsocks.ui.OptionsHostRulesPanel;
 import java.awt.EventQueue;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.Files;
@@ -191,6 +191,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
             server.stop();
             server.shutdownResolver();
         }
+        DnsResolver.shutdown();
         ZapCertProvider.reset();
         cachedIcon = null;
         socksServer = null;
@@ -274,11 +275,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
             return;
         }
         if (running) {
-            InetSocketAddress current = server.getListenAddress();
-            boolean addressChanged = current == null
-                    || !current.getHostString().equals(param.getBindAddress())
-                    || current.getPort() != param.getPort();
-            if (!addressChanged) {
+            if (!server.bindSettingsChanged()) {
                 updatePanelStatus();
                 return;
             }

@@ -17,7 +17,19 @@ public final class Redactor {
             "x-api-key", "api-key", "x-auth-token", "x-access-token",
             "x-csrf-token", "x-xsrf-token", "www-authenticate", "proxy-authenticate");
 
+    // Query parameter names that usually hold a secret.
+    private static final Pattern SENSITIVE_QUERY = Pattern.compile(
+            "(?i)([?&#][^=&#]*(?:token|key|secret|passw|pwd|session|auth|sig|code)[^=&#]*=)[^&#]*");
+
     private Redactor() {
+    }
+
+    /** Hides secret query values, then applies the user patterns. */
+    public static String redactUrl(String url, String extraPatterns) {
+        if (url == null) {
+            return "";
+        }
+        return redactValue(SENSITIVE_QUERY.matcher(url).replaceAll("$1[REDACTED]"), extraPatterns);
     }
 
     public static boolean isSensitiveHeader(String name, String value, String extraPatterns) {

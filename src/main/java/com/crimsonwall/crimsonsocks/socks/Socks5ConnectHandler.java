@@ -28,6 +28,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.socksx.v5.DefaultSocks5CommandResponse;
 import io.netty.handler.codec.socksx.v5.Socks5AddressType;
@@ -128,7 +129,7 @@ public class Socks5ConnectHandler extends ChannelInboundHandlerAdapter {
         newSession.setMatchedRule(routing.getRuleName());
         newSession.setTlsPolicy(routing.getTlsMode());
         newSession.setRuleRoute(routing.getRoute());
-        newSession.setEgressRoute(describeRoute(targetHost, targetPort, routing.getRoute()));
+        newSession.setEgressRoute(describeRoute(routing.getRoute()));
         this.session = newSession;
         server.registerSession(newSession);
 
@@ -151,6 +152,11 @@ public class Socks5ConnectHandler extends ChannelInboundHandlerAdapter {
 
         UpstreamConnector.connect(ctx.channel(), server, param, targetHost, targetPort,
                 routing.getRoute(), new UpstreamConnector.Callback() {
+                    @Override
+                    public void onRoute(String description) {
+                        newSession.setEgressRoute(description);
+                    }
+
                     @Override
                     public void onSuccess(Channel upstream, InetSocketAddress resolvedTarget) {
                         if (!completed.compareAndSet(false, true)) {
@@ -207,12 +213,16 @@ public class Socks5ConnectHandler extends ChannelInboundHandlerAdapter {
                 });
     }
 
-    private String describeRoute(String host, int port, String ruleRoute) {
-        try {
-            return EgressRoute.fromConfig(param, ruleRoute, host, port).getDescription();
-        } catch (RuntimeException e) {
-            return ruleRoute != null && !ruleRoute.isEmpty() ? ruleRoute : param.getUpstreamMode();
+    /** A first label for the route. UpstreamConnector reports the real route later. */
+    private String describeRoute(String ruleRoute) {
+        if (ruleRoute != null && !ruleRoute.isEmpty()) {
+            return ruleRoute;
         }
+        String discovery = param.getProxyDiscoveryMode();
+        if ("PAC".equals(discovery) || "SYSTEM".equals(discovery)) {
+            return discovery;
+        }
+        return param.getUpstreamMode();
     }
 
     private void handleUdpAssociate(ChannelHandlerContext ctx, Socks5CommandRequest req) {
@@ -233,9 +243,7 @@ public class Socks5ConnectHandler extends ChannelInboundHandlerAdapter {
         newSession.setMatchedRule(routing.getRuleName());
         newSession.setTlsPolicy(routing.getTlsMode());
         newSession.setRuleRoute(routing.getRoute());
-        newSession.setRuleRoute(routing.getRoute());
-        newSession.setEgressRoute(describeRoute(
-                req.dstAddr() == null ? "" : req.dstAddr(), req.dstPort(), routing.getRoute()));
+        newSession.setEgressRoute(describeRoute(routing.getRoute()));
         this.session = newSession;
         server.registerSession(newSession);
 
@@ -243,6 +251,8 @@ public class Socks5ConnectHandler extends ChannelInboundHandlerAdapter {
         Bootstrap bootstrap = new Bootstrap();
         bootstrap.group(ctx.channel().eventLoop())
                 .channel(NioDatagramChannel.class)
+                // The default buffer cuts datagrams over 2048 bytes.
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(65535))
                 .handler(relay);
         ChannelFuture bindFuture;
         try {

@@ -29,7 +29,9 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -90,6 +92,9 @@ public class SocksServer {
     private volatile Channel serverChannel;
     private volatile ExecutorService resolverExecutor;
     private volatile String lastError;
+    // Settings that the running server was started with.
+    private volatile String startedAddress;
+    private volatile int startedPort;
 
     private final CrimsonSocksParam param;
     private volatile List<HostRule> hostRules = Collections.emptyList();
@@ -145,6 +150,8 @@ public class SocksServer {
             return;
         }
 
+        requireSafeBind();
+
         EventLoopGroup boss = new NioEventLoopGroup(1, new DefaultThreadFactory("CrimsonSocks-Boss"));
         int workerThreads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
         EventLoopGroup worker =
@@ -165,6 +172,8 @@ public class SocksServer {
             bossGroup = boss;
             workerGroup = worker;
             serverChannel = future.channel();
+            startedAddress = param.getBindAddress();
+            startedPort = param.getPort();
             lastError = null;
 
             LOGGER.info("CrimsonSocks SOCKS5 server started on {}:{}", param.getBindAddress(),
@@ -173,6 +182,26 @@ public class SocksServer {
             lastError = describeBindError(e);
             futureCleanup(boss, worker);
             throw e instanceof Exception ? (Exception) e : new Exception(e);
+        }
+    }
+
+    /**
+     * Refuses an open proxy. The Options panel checks this too, but automation plans and profiles do
+     * not use the panel.
+     */
+    private void requireSafeBind() {
+        boolean loopback;
+        try {
+            loopback = InetAddress.getByName(param.getBindAddress()).isLoopbackAddress();
+        } catch (UnknownHostException e) {
+            loopback = false;
+        }
+        boolean auth = param.isAuthRequired() && !param.getAuthUsername().isEmpty()
+                && !param.getAuthPassword().isEmpty();
+        if (!loopback && !auth) {
+            lastError = "A non-loopback bind address needs authentication: "
+                    + param.getBindAddress();
+            throw new IllegalStateException(lastError);
         }
     }
 
@@ -255,6 +284,11 @@ public class SocksServer {
             return (InetSocketAddress) ch.localAddress();
         }
         return null;
+    }
+
+    /** True if the bind settings differ from those of the running server. */
+    public boolean bindSettingsChanged() {
+        return !param.getBindAddress().equals(startedAddress) || param.getPort() != startedPort;
     }
 
     public String getLastError() {

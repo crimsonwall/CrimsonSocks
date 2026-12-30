@@ -21,46 +21,71 @@ import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import com.crimsonwall.crimsonsocks.inspect.ProtocolSniffer;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.DatagramPacket;
+import io.netty.channel.socket.nio.NioDatagramChannel;
 import java.io.IOException;
-import java.net.Inet4Address;
-import java.net.Inet6Address;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * SOCKS5 UDP ASSOCIATE relay (RFC 1928 §7). Fragmented datagrams (FRAG != 0) are dropped. Target
- * names are resolved asynchronously on the shared resolver pool. UDP payloads are relayed without
- * inspection/capture; TCP sessions remain the unit for capture.
+ * SOCKS5 UDP ASSOCIATE relay (RFC 1928 section 7). It uses two sockets. The client socket is bound
+ * to the listen address and accepts only the client of the TCP control connection. The remote socket
+ * is bound to all addresses, so it can reach remote hosts. It accepts only known targets. Each
+ * destination gets its own route. Fragmented datagrams are dropped.
  */
 public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket> {
 
     private static final Logger LOGGER = LogManager.getLogger(UdpRelayHandler.class);
+    private static final int MAX_DESTINATIONS = 1024;
 
     private final SocksServer server;
     private final CrimsonSocksParam param;
     private final StreamSession session;
     private final Channel controlChannel;
+    private final String defaultRuleRoute;
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private final Map<String, InetSocketAddress> routes = new ConcurrentHashMap<>();
-    private final EgressRoute route;
+    // Decision per "host:port". It is read and written on the event loop only.
+    private final Map<String, CompletableFuture<Decision>> decisions = new HashMap<>();
+    // Remote addresses that the client has sent to.
+    private final Set<String> knownTargets = ConcurrentHashMap.newKeySet();
+    private final Map<String, UpstreamSocks5Udp> upstreams = new ConcurrentHashMap<>();
     private volatile InetSocketAddress clientUdpAddress;
     private volatile Channel udpChannel;
-    private volatile UpstreamSocks5Udp upstreamUdp;
-    private final boolean upstreamUdpMode;
-    private final boolean udpBlocked;
+    private volatile ChannelFuture remoteBind;
+
+    /** How to send the datagrams of one destination. */
+    private static final class Decision {
+        final InetSocketAddress direct;
+        final UpstreamSocks5Udp upstream;
+        final String blocked;
+
+        Decision(InetSocketAddress direct, UpstreamSocks5Udp upstream, String blocked) {
+            this.direct = direct;
+            this.upstream = upstream;
+            this.blocked = blocked;
+        }
+    }
 
     public UdpRelayHandler(SocksServer server, CrimsonSocksParam param, StreamSession session,
             Channel controlChannel) {
@@ -73,99 +98,54 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         this.param = param;
         this.session = session;
         this.controlChannel = controlChannel;
-        EgressRoute resolved;
-        try {
-            resolved = EgressRoute.fromConfig(param, ruleRoute,
-                    session.getTarget() != null ? session.getTarget().getHostString() : "",
-                    session.getTarget() != null ? session.getTarget().getPort() : 0);
-        } catch (RuntimeException e) {
-            resolved = EgressRoute.direct();
-        }
-        this.route = resolved;
-        this.upstreamUdpMode = resolved.getHops().size() == 1
-                && resolved.getHops().get(0).getType() == EgressRoute.HopType.SOCKS5;
-        this.udpBlocked = !resolved.isDirect() && !upstreamUdpMode;
-        if (upstreamUdpMode) {
-            initUpstreamUdp();
-        }
+        this.defaultRuleRoute = ruleRoute == null ? "" : ruleRoute;
     }
 
-    private void initUpstreamUdp() {
-        EgressRoute.Hop hop = route.getHops().get(0);
-        ExecutorService executor = server != null ? server.getResolverExecutor() : null;
-        if (executor == null) {
-            return;
-        }
-        executor.execute(() -> {
-            try {
-                UpstreamSocks5Udp udp = new UpstreamSocks5Udp(hop.getHost(), hop.getPort(),
-                        hop.getUsername(), hop.getPassword(),
-                        Math.max(1000, param.getConnectTimeoutMs()), new UpstreamSocks5Udp.Listener() {
-                            @Override
-                            public void onDatagram(InetSocketAddress sender, byte[] payload) {
-                                Channel ch = udpChannel;
-                                if (ch != null && ch.isActive()) {
-                                    ch.eventLoop().execute(() ->
-                                            deliverToClient(sender, payload));
-                                }
-                            }
-
-                            @Override
-                            public void onClosed(String reason) {
-                                if (!closed.get()) {
-                                    session.setProtocolDetails(reason);
-                                }
-                            }
-                        });
-                if (closed.get()) {
-                    udp.close();
-                } else {
-                    upstreamUdp = udp;
-                }
-            } catch (IOException | RuntimeException e) {
-                LOGGER.debug("Upstream SOCKS5 UDP setup failed: {}", e.toString());
-                session.setProtocolDetails("Upstream UDP unavailable: " + e.getMessage());
-            }
-        });
-    }
-
+    /** Sets the client socket and opens the socket for remote hosts. */
     public void setUdpChannel(Channel udpChannel) {
         this.udpChannel = udpChannel;
+        this.remoteBind = new Bootstrap()
+                .group(udpChannel.eventLoop())
+                .channel(NioDatagramChannel.class)
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(65535))
+                .handler(new SimpleChannelInboundHandler<DatagramPacket>() {
+                    @Override
+                    protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
+                        InetSocketAddress sender = packet.sender();
+                        if (knownTargets.contains(key(sender))) {
+                            byte[] payload = new byte[packet.content().readableBytes()];
+                            packet.content().readBytes(payload);
+                            relayToClient(sender, payload);
+                        }
+                    }
+                })
+                .bind(0);
     }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, DatagramPacket packet) {
-        if (closed.get()) {
+        if (closed.get() || !isFromClient(packet.sender())) {
             return;
         }
-        InetSocketAddress sender = packet.sender();
         ByteBuf content = packet.content();
         byte[] bytes = new byte[content.readableBytes()];
         content.readBytes(bytes);
-        if (bytes.length < 4) {
+        if (bytes.length < 10 || bytes[0] != 0 || bytes[1] != 0) {
             return;
         }
-        if (looksLikeClientDatagram(bytes)) {
-            clientUdpAddress = sender;
-            handleClientDatagram(ctx, sender, bytes);
-        } else {
-            handleRemoteDatagram(ctx, sender, bytes);
-        }
+        clientUdpAddress = packet.sender();
+        handleClientDatagram(ctx, packet.sender(), bytes);
     }
 
-    private static boolean looksLikeClientDatagram(byte[] bytes) {
-        if (bytes.length < 10) {
+    /** The source IP must be the peer of the control connection. The first port stays fixed. */
+    private boolean isFromClient(InetSocketAddress sender) {
+        if (!(controlChannel.remoteAddress() instanceof InetSocketAddress)) {
             return false;
         }
-        if (bytes[0] != 0 || bytes[1] != 0) {
-            return false;
-        }
-        int frag = bytes[2] & 0xFF;
-        int atyp = bytes[3] & 0xFF;
-        if (frag != 0) {
-            return true; // recognized as a SOCKS UDP datagram, but fragmented; drop it
-        }
-        return atyp == 1 || atyp == 3 || atyp == 4;
+        InetAddress peer = ((InetSocketAddress) controlChannel.remoteAddress()).getAddress();
+        InetSocketAddress known = clientUdpAddress;
+        return peer != null && peer.equals(sender.getAddress())
+                && (known == null || known.getPort() == sender.getPort());
     }
 
     private void handleClientDatagram(ChannelHandlerContext ctx, InetSocketAddress client,
@@ -215,8 +195,6 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         byte[] payload = new byte[bytes.length - pos];
         System.arraycopy(bytes, pos, payload, 0, payload.length);
 
-        String routeKey = host + ":" + port;
-        routes.putIfAbsent(routeKey, client);
         session.addBytesUp(payload.length);
         session.captureUp(payload, 0, payload.length);
         session.addCaptureChunk(true, payload, 0, payload.length);
@@ -226,77 +204,116 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         if (server != null) {
             server.updateSession(session);
         }
-        if (udpBlocked) {
-            session.setProtocolDetails("UDP blocked: upstream route does not support UDP");
-            return;
-        }
-        if (upstreamUdpMode) {
-            final UpstreamSocks5Udp upstream = upstreamUdp;
-            if (upstream != null) {
-                ExecutorService exec = server != null ? server.getResolverExecutor() : null;
-                Runnable task = () -> {
-                    try {
-                        upstream.send(host, port, payload);
-                    } catch (IOException e) {
-                        LOGGER.debug("Upstream UDP send failed: {}", e.toString());
-                    }
-                };
-                if (exec != null) {
-                    exec.execute(task);
-                } else {
-                    task.run();
-                }
-            }
-            return;
-        }
 
-        byte[] literal = parseLiteral(host);
-        if (literal != null) {
-            sendToTarget(ctx, new InetSocketAddress(
-                    createAddress(literal), port), payload, routeKey, client);
-            return;
+        String destination = host + ":" + port;
+        if (decisions.size() >= MAX_DESTINATIONS && !decisions.containsKey(destination)) {
+            decisions.clear();
         }
-        ExecutorService resolver = server != null ? server.getResolverExecutor() : null;
-        if (resolver == null) {
-            return;
-        }
-        CompletableFuture.supplyAsync(() -> {
-            try {
-                return InetAddress.getAllByName(host);
-            } catch (UnknownHostException e) {
-                throw new RuntimeException(e);
+        CompletableFuture<Decision> decision =
+                decisions.computeIfAbsent(destination, k -> decide(host, port));
+        decision.whenComplete((result, error) -> ctx.executor().execute(() -> {
+            if (error != null) {
+                decisions.remove(destination, decision);
+                session.setProtocolDetails("UDP blocked: " + error.getMessage());
+            } else {
+                send(result, host, port, payload);
             }
-        }, resolver).whenComplete((addresses, error) -> {
-            if (error != null || addresses == null || addresses.length == 0) {
-                LOGGER.debug("UDP target resolution failed for {}", host);
-                return;
-            }
-            InetSocketAddress target = new InetSocketAddress(addresses[0], port);
-            ctx.executor().execute(() -> sendToTarget(ctx, target, payload, routeKey, client));
-        });
+        }));
     }
 
-    private void sendToTarget(ChannelHandlerContext ctx, InetSocketAddress target, byte[] payload,
-            String routeKey, InetSocketAddress client) {
+    /** Selects the route for one destination. This can block, so it uses the resolver pool. */
+    private CompletableFuture<Decision> decide(String host, int port) {
+        ExecutorService resolver = server != null ? server.getResolverExecutor() : null;
+        Supplier<Decision> work = () -> {
+            SocksServer.Routing routing = server != null ? server.resolveRouting(host) : null;
+            String ruleRoute = routing != null && routing.getRuleName() != null
+                    ? routing.getRoute() : defaultRuleRoute;
+            EgressRoute route = EgressRoute.fromConfig(param, ruleRoute, host, port);
+            try {
+                if (route.isDirect()) {
+                    InetAddress address = DnsResolver.resolveAll(param, host).get(0);
+                    return new Decision(new InetSocketAddress(address, port), null, null);
+                }
+                if (route.getHops().size() == 1
+                        && route.getHops().get(0).getType() == EgressRoute.HopType.SOCKS5) {
+                    return new Decision(null, upstream(route.getHops().get(0)), null);
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return new Decision(null, null, "upstream route does not support UDP");
+        };
+        return resolver != null
+                ? CompletableFuture.supplyAsync(work, resolver)
+                : CompletableFuture.supplyAsync(work);
+    }
+
+    private synchronized UpstreamSocks5Udp upstream(EgressRoute.Hop hop) throws IOException {
+        String hopKey = hop.getHost() + ":" + hop.getPort() + ":" + hop.getUsername();
+        UpstreamSocks5Udp existing = upstreams.get(hopKey);
+        if (existing != null) {
+            return existing;
+        }
+        UpstreamSocks5Udp udp = new UpstreamSocks5Udp(hop.getHost(), hop.getPort(),
+                hop.getUsername(), hop.getPassword(),
+                Math.max(1000, param.getConnectTimeoutMs()), new UpstreamSocks5Udp.Listener() {
+                    @Override
+                    public void onDatagram(InetSocketAddress sender, byte[] payload) {
+                        Channel ch = udpChannel;
+                        if (ch != null && ch.isActive()) {
+                            ch.eventLoop().execute(() -> relayToClient(sender, payload));
+                        }
+                    }
+
+                    @Override
+                    public void onClosed(String reason) {
+                        upstreams.remove(hopKey);
+                        if (!closed.get()) {
+                            session.setProtocolDetails(reason);
+                        }
+                    }
+                });
+        if (closed.get()) {
+            udp.close();
+            throw new IOException("UDP association closed");
+        }
+        upstreams.put(hopKey, udp);
+        return udp;
+    }
+
+    private void send(Decision decision, String host, int port, byte[] payload) {
         if (closed.get()) {
             return;
         }
-        routes.put(routeKey, client);
-        String resolvedKey = key(target);
-        routes.put(resolvedKey, client);
-        ctx.writeAndFlush(new DatagramPacket(Unpooled.wrappedBuffer(payload), target));
+        if (decision.blocked != null) {
+            session.setProtocolDetails("UDP blocked: " + decision.blocked);
+            return;
+        }
+        if (decision.upstream != null) {
+            try {
+                decision.upstream.send(host, port, payload);
+            } catch (IOException e) {
+                LOGGER.debug("Upstream UDP send failed: {}", e.toString());
+            }
+            return;
+        }
+        knownTargets.add(key(decision.direct));
+        ChannelFuture bind = remoteBind;
+        if (bind != null) {
+            bind.addListener((ChannelFutureListener) future -> {
+                if (future.isSuccess()) {
+                    future.channel().writeAndFlush(new DatagramPacket(
+                            Unpooled.wrappedBuffer(payload), decision.direct));
+                }
+            });
+        }
     }
 
-    private void handleRemoteDatagram(ChannelHandlerContext ctx, InetSocketAddress sender,
-            byte[] payload) {
-        InetSocketAddress client = routes.get(key(sender));
-        if (client == null) {
-            client = routes.get(sender.getHostString() + ":" + sender.getPort());
-        }
-        if (client == null) {
-            client = clientUdpAddress;
-        }
-        if (client == null) {
+    /** Records a reply and sends it to the client with the SOCKS UDP header. */
+    private void relayToClient(InetSocketAddress sender, byte[] payload) {
+        InetSocketAddress client = clientUdpAddress;
+        Channel udp = udpChannel;
+        if (closed.get() || client == null || udp == null || !udp.isActive()) {
             return;
         }
         session.addBytesDown(payload.length);
@@ -306,21 +323,6 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         updateUdpProtocol(payload);
         if (server != null) {
             server.updateSession(session);
-        }
-        deliverToClient(sender, payload);
-    }
-
-    private void deliverToClient(InetSocketAddress sender, byte[] payload) {
-        InetSocketAddress client = routes.get(key(sender));
-        if (client == null) {
-            client = clientUdpAddress;
-        }
-        if (client == null) {
-            return;
-        }
-        Channel udp = udpChannel;
-        if (udp == null || !udp.isActive()) {
-            return;
         }
         byte[] header = buildUdpHeader(sender);
         ByteBuf out = Unpooled.buffer(header.length + payload.length);
@@ -341,23 +343,26 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         }
     }
 
-    private static byte[] buildUdpHeader(InetSocketAddress address) {
+    static byte[] buildUdpHeader(InetSocketAddress address) {
         InetAddress inet = address.getAddress();
-        if (inet instanceof Inet6Address) {
-            byte[] raw = inet.getAddress();
-            byte[] header = new byte[4 + 16 + 2];
-            header[3] = 4;
-            System.arraycopy(raw, 0, header, 4, 16);
-            header[20] = (byte) ((address.getPort() >> 8) & 0xFF);
-            header[21] = (byte) (address.getPort() & 0xFF);
-            return header;
+        byte[] raw = inet != null ? inet.getAddress() : parseLiteral(address.getHostString());
+        int atyp;
+        if (raw == null) {
+            // An upstream proxy can report a domain name. Keep the name.
+            byte[] name = address.getHostString().getBytes(StandardCharsets.US_ASCII);
+            int length = Math.min(name.length, 255);
+            raw = new byte[length + 1];
+            raw[0] = (byte) length;
+            System.arraycopy(name, 0, raw, 1, length);
+            atyp = 3;
+        } else {
+            atyp = raw.length == 16 ? 4 : 1;
         }
-        byte[] raw = inet != null ? inet.getAddress() : new byte[] {0, 0, 0, 0};
-        byte[] header = new byte[4 + 4 + 2];
-        header[3] = 1;
-        System.arraycopy(raw, 0, header, 4, 4);
-        header[8] = (byte) ((address.getPort() >> 8) & 0xFF);
-        header[9] = (byte) (address.getPort() & 0xFF);
+        byte[] header = new byte[4 + raw.length + 2];
+        header[3] = (byte) atyp;
+        System.arraycopy(raw, 0, header, 4, raw.length);
+        header[header.length - 2] = (byte) ((address.getPort() >> 8) & 0xFF);
+        header[header.length - 1] = (byte) (address.getPort() & 0xFF);
         return header;
     }
 
@@ -389,24 +394,10 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         return null;
     }
 
-    private static InetAddress createAddress(byte[] raw) {
-        try {
-            return InetAddress.getByAddress(raw);
-        } catch (UnknownHostException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
     private static String key(InetSocketAddress address) {
-        return key(address.getAddress() != null ? address.getAddress() : null, address.getHostString(),
-                address.getPort());
-    }
-
-    private static String key(InetAddress address, String fallbackHost, int port) {
-        if (address instanceof Inet4Address || address instanceof Inet6Address) {
-            return address.getHostAddress() + ":" + port;
-        }
-        return fallbackHost + ":" + port;
+        return address.getAddress() != null
+                ? address.getAddress().getHostAddress() + ":" + address.getPort()
+                : address.getHostString() + ":" + address.getPort();
     }
 
     public UdpRelayHandler start() {
@@ -429,9 +420,11 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        UpstreamSocks5Udp up = upstreamUdp;
-        if (up != null) {
-            up.close();
+        upstreams.values().forEach(UpstreamSocks5Udp::close);
+        upstreams.clear();
+        ChannelFuture remote = remoteBind;
+        if (remote != null) {
+            remote.channel().close();
         }
         Channel udp = udpChannel;
         if (udp != null && udp.isActive()) {

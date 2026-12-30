@@ -1261,6 +1261,11 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         if (session == null || exchange == null) {
             return;
         }
+        if (exchange.isRequestTruncated()) {
+            // A cut body does not match its Content-Length header.
+            showError(Constant.messages.getString("crimsonsocks.http.replayTruncated"));
+            return;
+        }
         InetSocketAddress target = session.getResolvedTarget() != null
                 && session.getResolvedTarget().getAddress() != null
                 ? session.getResolvedTarget() : session.getTarget();
@@ -1583,7 +1588,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
 
         JSONObject request = new JSONObject();
         request.put("method", method);
-        request.put("url", url);
+        request.put("url", redaction != null ? Redactor.redactUrl(url, redaction) : url);
         request.put("httpVersion", httpVersion);
         request.put("headers", toHarHeaders(reqLines, redaction));
         request.put("queryString", new JSONArray());
@@ -1593,8 +1598,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         if (!reqBody.isEmpty()) {
             JSONObject postData = new JSONObject();
             postData.put("mimeType", contentType(reqLines));
-            postData.put("text", redaction != null
-                    ? Redactor.redactValue(reqBody, redaction) : reqBody);
+            putHarText(postData, reqBody, redaction);
             request.put("postData", postData);
         }
 
@@ -1615,8 +1619,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         JSONObject content = new JSONObject();
         content.put("size", respBody.length());
         content.put("mimeType", contentType(respLines));
-        content.put("text", redaction != null
-                ? Redactor.redactValue(respBody, redaction) : respBody);
+        putHarText(content, respBody, redaction);
         response.put("content", content);
         response.put("redirectURL", "");
         response.put("headersSize", respEnd + 4);
@@ -1636,6 +1639,28 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         entry.put("serverIPAddress", session.getResolvedTargetString());
         entry.put("comment", "CrimsonSocks session #" + session.getId());
         return entry;
+    }
+
+    /**
+     * Writes a body into a HAR object. The input has one char per byte. UTF-8 text stays text.
+     * Other bytes become base64. A binary body cannot be redacted, so redaction removes it.
+     */
+    private static void putHarText(JSONObject target, String body, String redaction) {
+        byte[] bytes = body.getBytes(StandardCharsets.ISO_8859_1);
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder()
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            if (redaction != null) {
+                target.put("text", "[REDACTED binary body]");
+                return;
+            }
+            target.put("text", java.util.Base64.getEncoder().encodeToString(bytes));
+            target.put("encoding", "base64");
+            return;
+        }
+        target.put("text", redaction != null ? Redactor.redactValue(text, redaction) : text);
     }
 
     private static JSONArray toHarHeaders(String[] lines, String redaction) {

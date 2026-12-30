@@ -65,6 +65,7 @@ public final class ProbeService {
         long start = System.nanoTime();
         Socket socket = null;
         try {
+            TargetPolicy.check(tryTls, host, port);
             EgressRoute route = EgressRoute.fromConfig(param, ruleRoute, host, port);
             socket = EgressClient.connect(param, route, host, port, timeoutMs);
             if (!tryTls) {
@@ -115,6 +116,7 @@ public final class ProbeService {
         long start = System.nanoTime();
         Socket socket = null;
         try {
+            TargetPolicy.check(tls, sniHost != null && !sniHost.isEmpty() ? sniHost : host, port);
             EgressRoute route = EgressRoute.fromConfig(param, ruleRoute, host, port);
             socket = EgressClient.connect(param, route, host, port, timeoutMs);
             if (tls) {

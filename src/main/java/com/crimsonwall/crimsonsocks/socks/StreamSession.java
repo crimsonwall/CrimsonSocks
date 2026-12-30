@@ -58,8 +58,10 @@ public class StreamSession {
         private final String summary;
         private final Instant time;
         private volatile int historyId;
+        private final boolean requestTruncated;
 
         HttpExchange(byte[] request, byte[] response, String summary, int historyId) {
+            this.requestTruncated = request != null && request.length > MAX_STORED_BYTES;
             this.request = copyBounded(request, MAX_STORED_BYTES);
             this.response = copyBounded(response, MAX_STORED_BYTES);
             this.summary = summary == null ? "" : summary;
@@ -91,6 +93,11 @@ public class StreamSession {
 
         public Instant getTime() {
             return time;
+        }
+
+        /** True if the stored request is shorter than the request that was sent. */
+        public boolean isRequestTruncated() {
+            return requestTruncated;
         }
 
         private long size() {

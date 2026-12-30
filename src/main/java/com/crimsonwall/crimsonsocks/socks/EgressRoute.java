@@ -19,6 +19,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Ordered egress route (direct or a chain of HTTP/HTTPS CONNECT/SOCKS5 hops) resolved from global
@@ -104,17 +106,13 @@ public final class EgressRoute {
         if (ruleRoute != null && !ruleRoute.trim().isEmpty()) {
             return parseChain(ruleRoute, param, "rule route");
         }
+        // A failed discovery must not fall back. A fallback can send traffic direct.
         String discovery = param.getProxyDiscoveryMode();
         if ("SYSTEM".equals(discovery)) {
-            EgressRoute system = fromSystemProxy(param, targetHost, targetPort);
-            if (system != null) {
-                return system;
-            }
-        } else if ("PAC".equals(discovery)) {
-            EgressRoute pac = fromPac(param, targetHost, targetPort);
-            if (pac != null) {
-                return pac;
-            }
+            return fromSystemProxy(param, targetHost, targetPort);
+        }
+        if ("PAC".equals(discovery)) {
+            return fromPac(param, targetHost, targetPort);
         }
         String chain = param.getUpstreamChain();
         if (chain != null && !chain.trim().isEmpty()) {
@@ -157,17 +155,14 @@ public final class EgressRoute {
                 if (proxy.address() instanceof InetSocketAddress) {
                     InetSocketAddress addr = (InetSocketAddress) proxy.address();
                     HopType type = proxy.type() == Proxy.Type.SOCKS ? HopType.SOCKS5 : HopType.HTTP;
-                    Hop hop = new Hop(type,
-                            addr.getHostString(), addr.getPort(),
-                            param.getUpstreamUsername(), param.getUpstreamPassword(),
-                            param.getUpstreamAuthMode());
+                    Hop hop = discoveredHop(param, type, addr.getHostString(), addr.getPort());
                     return new EgressRoute(Collections.singletonList(hop), describeHop(hop));
                 }
             }
         } catch (Exception e) {
-            // fall through to manual config
+            throw new IllegalStateException("System proxy lookup failed: " + e.getMessage(), e);
         }
-        return null;
+        throw new IllegalStateException("System proxy lookup gave no usable result");
     }
 
     private static EgressRoute fromPac(CrimsonSocksParam param, String targetHost,
@@ -175,7 +170,7 @@ public final class EgressRoute {
         try {
             String directive = PacResolver.evaluate(param.getPacUrl(), targetHost, targetPort);
             if (directive == null) {
-                return null;
+                throw new IllegalStateException("PAC gave no result");
             }
             String first = directive.split(";")[0].trim();
             if (first.isEmpty() || first.toUpperCase(Locale.ROOT).startsWith("DIRECT")) {
@@ -183,7 +178,7 @@ public final class EgressRoute {
             }
             String[] parts = first.split("\\s+", 2);
             if (parts.length < 2) {
-                return null;
+                throw new IllegalStateException("PAC result is not valid: " + first);
             }
             String kind = parts[0].toUpperCase(Locale.ROOT);
             String hostPort = parts[1].trim();
@@ -196,12 +191,30 @@ public final class EgressRoute {
             } else {
                 type = HopType.HTTP;
             }
-            Hop hop = new Hop(type, hp.host, hp.port, param.getUpstreamUsername(),
-                    param.getUpstreamPassword(), param.getUpstreamAuthMode());
+            Hop hop = discoveredHop(param, type, hp.host, hp.port);
             return new EgressRoute(Collections.singletonList(hop), "PAC " + describeHop(hop));
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
-            return null;
+            throw new IllegalStateException("PAC lookup failed: " + e.getMessage(), e);
         }
+    }
+
+    /** True if the hop is the proxy that the global credentials belong to. */
+    private static boolean isConfiguredUpstream(CrimsonSocksParam param, String host, int port) {
+        String upstream = param.getUpstreamHost();
+        return upstream != null && !upstream.isEmpty() && upstream.equalsIgnoreCase(host)
+                && port == param.getUpstreamPort();
+    }
+
+    /** Builds a discovered hop. Other proxies never get the global credentials. */
+    private static Hop discoveredHop(CrimsonSocksParam param, HopType type, String host,
+            int port) {
+        if (isConfiguredUpstream(param, host, port)) {
+            return new Hop(type, host, port, param.getUpstreamUsername(),
+                    param.getUpstreamPassword(), param.getUpstreamAuthMode());
+        }
+        return new Hop(type, host, port, "", "", "BASIC");
     }
 
     private static int defaultPort(String kind) {
@@ -266,13 +279,15 @@ public final class EgressRoute {
                     : CrimsonSocksParam.UPSTREAM_SOCKS5.equals(mode) ? HopType.SOCKS5 : HopType.HTTP;
             rest = spec;
         }
-        String username = param.getUpstreamUsername();
-        String password = param.getUpstreamPassword();
-        String authMode = param.getUpstreamAuthMode();
+        String username = "";
+        String password = "";
+        String authMode = "BASIC";
+        boolean ownCredentials = false;
         int at = rest.lastIndexOf('@');
         if (at >= 0) {
             String userInfo = rest.substring(0, at);
             rest = rest.substring(at + 1);
+            ownCredentials = true;
             int colon = userInfo.indexOf(':');
             if (colon >= 0) {
                 username = userInfo.substring(0, colon);
@@ -281,13 +296,18 @@ public final class EgressRoute {
                 username = userInfo;
                 password = "";
             }
-            if (type != HopType.SOCKS5) {
-                authMode = "BASIC";
+            if (type == HopType.SOCKS5) {
+                authMode = param.getUpstreamAuthMode();
             }
         }
         HostPort hp = HostPort.parse(rest, defaultPort(type.name()));
         if (hp.host.isEmpty() || hp.port < 1 || hp.port > 65535) {
             throw new IllegalArgumentException("Invalid route hop: " + spec);
+        }
+        if (!ownCredentials && isConfiguredUpstream(param, hp.host, hp.port)) {
+            username = param.getUpstreamUsername();
+            password = param.getUpstreamPassword();
+            authMode = param.getUpstreamAuthMode();
         }
         return new Hop(type, hp.host, hp.port, username, password, authMode);
     }
@@ -361,6 +381,11 @@ public final class EgressRoute {
 
     /** Minimal PAC evaluator (uses a JS engine if present, otherwise extracts a proxy directive). */
     static final class PacResolver {
+        private static final long CACHE_MS = 60_000;
+        // PAC text by URL, so one connection does not load the file again.
+        private static final Map<String, Map.Entry<Long, String>> CACHE =
+                new ConcurrentHashMap<>();
+
         private PacResolver() {
         }
 
@@ -368,7 +393,7 @@ public final class EgressRoute {
             if (pacUrl == null || pacUrl.trim().isEmpty()) {
                 return null;
             }
-            String text = loadPac(pacUrl.trim());
+            String text = cachedPac(pacUrl.trim());
             String url = "https://" + host + (port == 443 ? "/" : ":" + port + "/");
             try {
                 javax.script.ScriptEngine engine = new javax.script.ScriptEngineManager()
@@ -405,6 +430,17 @@ public final class EgressRoute {
                 }
             }
             return chosen;
+        }
+
+        private static String cachedPac(String pacUrl) throws Exception {
+            long now = System.currentTimeMillis();
+            Map.Entry<Long, String> entry = CACHE.get(pacUrl);
+            if (entry != null && now - entry.getKey() < CACHE_MS) {
+                return entry.getValue();
+            }
+            String text = loadPac(pacUrl);
+            CACHE.put(pacUrl, Map.entry(now, text));
+            return text;
         }
 
         private static String loadPac(String pacUrl) throws Exception {

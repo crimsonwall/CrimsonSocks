@@ -104,7 +104,7 @@ public class Socks4Handler extends ChannelInboundHandlerAdapter {
         newSession.setMatchedRule(routing.getRuleName());
         newSession.setTlsPolicy(routing.getTlsMode());
         newSession.setRuleRoute(routing.getRoute());
-        newSession.setEgressRoute(describeRoute(targetHost, targetPort, routing.getRoute()));
+        newSession.setEgressRoute(describeRoute(routing.getRoute()));
         newSession.setDetectedProtocol("SOCKS4");
         this.session = newSession;
         server.registerSession(newSession);
@@ -123,6 +123,11 @@ public class Socks4Handler extends ChannelInboundHandlerAdapter {
 
         UpstreamConnector.connect(ctx.channel(), server, param, targetHost, targetPort,
                 routing.getRoute(), new UpstreamConnector.Callback() {
+                    @Override
+                    public void onRoute(String description) {
+                        newSession.setEgressRoute(description);
+                    }
+
                     @Override
                     public void onSuccess(Channel upstream, InetSocketAddress resolvedTarget) {
                         if (!completed.compareAndSet(false, true)) {
@@ -180,12 +185,16 @@ public class Socks4Handler extends ChannelInboundHandlerAdapter {
                 });
     }
 
-    private String describeRoute(String host, int port, String ruleRoute) {
-        try {
-            return EgressRoute.fromConfig(param, ruleRoute, host, port).getDescription();
-        } catch (RuntimeException e) {
-            return ruleRoute != null && !ruleRoute.isEmpty() ? ruleRoute : param.getUpstreamMode();
+    /** A first label for the route. UpstreamConnector reports the real route later. */
+    private String describeRoute(String ruleRoute) {
+        if (ruleRoute != null && !ruleRoute.isEmpty()) {
+            return ruleRoute;
         }
+        String discovery = param.getProxyDiscoveryMode();
+        if ("PAC".equals(discovery) || "SYSTEM".equals(discovery)) {
+            return discovery;
+        }
+        return param.getUpstreamMode();
     }
 
     private static void removeHandshakeHandlers(ChannelHandlerContext ctx) {

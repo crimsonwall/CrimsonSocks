@@ -1064,11 +1064,6 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
     }
 
     @Override
-    public String getHelpIndex() {
-        return "crimsonsocks.options";
-    }
-
-    @Override
     public void onShow() {
         super.onShow();
         updateControls();

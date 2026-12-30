@@ -81,24 +81,27 @@ Rules are evaluated in order; the first enabled rule whose Java regex matches th
 Prefix `crimsonsocks`.
 
 - **Views:** `status` (includes route health), `streams` (optional `offset`, `count`), `stream` (`id`), `streamCount`, `streamCapture` (`id`, optional `direction`, `format`), `hostRules`, `webSocketMessages` (`id`)
-- **Actions:** `start`, `stop`, `clearStreams`/`disconnectAll`, `clearHistory`, `closeStream` (`id`), `setInspectionMode`, `setTlsInterception`, `setFeedHistory`, `setHostRules`, `exportCaCert`, `exportStream` (raw/hex/text/pcap), `testUpstream` (optional host/port), `probe` (host, port, optional tls/route), `exportProfile`/`importProfile` (path inside ZAP home, `.json`)
+- **Actions:** `start`, `stop`, `clearStreams`/`disconnectAll`, `clearHistory`, `closeStream` (`id`), `setInspectionMode`, `setTlsInterception`, `setFeedHistory`, `setHostRules`, `exportCaCert`, `exportStream` (raw/hex/text/pcap), `testUpstream` (host, optional port), `probe` (host, port, optional tls/route), `exportProfile`/`importProfile` (path inside ZAP home, `.json`)
 
 `status` always contains: `running`, `enabled`, `bindAddress`, `port`, `activeStreams`, `totalStreams`, `inspectionMode`, `tlsInterception`, `tlsAvailable`, `tlsError`, `feedHistory`, `upstreamMode`, `lastError`.
 
 ## Limitations
 
 - SOCKS5 `BIND` is rejected with `COMMAND_UNSUPPORTED`.
-- UDP ASSOCIATE is relayed pass-through only (no capture/TLS inspection); fragmented UDP datagrams are dropped.
-- HTTP/2 reassembly works over TLS when ALPN selects `h2` on both client and upstream sides; if the upstream does not negotiate the same protocol as the client, the stream closes with an explicit ALPN mismatch error. Cleartext h2c prior-knowledge is not decoded.
-- WebSocket reassembly covers HTTP/1.1 Upgrade connections (TLS or plaintext). WebSocket over HTTP/2 extended CONNECT (RFC 8441) and permessage-deflate payload decompression are not decoded.
+- UDP ASSOCIATE datagrams are captured but not decrypted. Fragmented UDP datagrams are dropped.
+- HTTP/2 reassembly works over TLS when ALPN selects `h2`. The upstream handshake comes first. The client is offered only the protocol that the upstream selected. Cleartext h2c prior-knowledge is not decoded.
+- WebSocket reassembly covers HTTP/1.1 Upgrade and HTTP/2 extended CONNECT. permessage-deflate payload decompression is not supported.
 - PCAP export synthesizes TCP packets from captured payloads (decrypted plaintext for TLS-intercepted streams), not raw wire packets; packet boundaries/timestamps are reconstructed.
 - Upstream TLS supports trust-all/system/custom CA and client certificates (PEM PKCS#8 or PKCS#12).
 - PAC support uses a JS engine when available; otherwise the first proxy directive is used (not full PAC semantics).
 - NTLMv2 is implemented natively; Negotiate relies on an available Kerberos/SPNEGO ticket cache.
 - HTTPS proxy hops are supported as the first hop only; multi-hop chains use HTTP/SOCKS5 after the first hop.
 - UDP chaining is supported through a single upstream SOCKS5 hop; UDP is blocked (not leaked direct) when the selected route cannot carry UDP.
-- STARTTLS interception upgrades mid-stream TLS; WebSocket over HTTP/2 extended CONNECT is supported; permessage-deflate payload decompression is not.
-- Inspection/TLS errors mark the stream `ERROR` with a visible reason and close it; they do not silently fall back.
+- STARTTLS interception upgrades mid-stream TLS.
+- A TLS handshake error marks the stream `ERROR` and closes it. If no certificate can be made, the stream is relayed without interception and is labelled `TLS (not intercepted)`.
+- System and custom CA trust modes check the server host name.
+- Global upstream credentials are sent only to the configured upstream host and port.
+- If system proxy or PAC lookup fails, the connection fails. It does not go direct.
 
 ## Security Notes
 

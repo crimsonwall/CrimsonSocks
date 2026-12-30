@@ -156,6 +156,10 @@ public final class UpstreamSocks5Udp {
             while (!closed) {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                 udpSocket.receive(packet);
+                // Only the relay of the upstream proxy can send replies.
+                if (!packet.getAddress().equals(relayAddress.getAddress())) {
+                    continue;
+                }
                 byte[] data = new byte[packet.getLength()];
                 System.arraycopy(buffer, 0, data, 0, data.length);
                 parseAndDeliver(data);

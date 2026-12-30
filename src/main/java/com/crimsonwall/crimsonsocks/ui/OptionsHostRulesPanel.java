@@ -658,11 +658,6 @@ public class OptionsHostRulesPanel extends AbstractParamPanel implements TableCe
         extension.saveHostRules();
     }
 
-    @Override
-    public String getHelpIndex() {
-        return "crimsonsocks.hostrules";
-    }
-
     // --- Action column renderer/editor ---
 
     @Override

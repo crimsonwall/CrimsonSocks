@@ -46,7 +46,19 @@ public class Socks5AuthHandler extends ChannelInboundHandlerAdapter {
     private static final Logger LOGGER = LogManager.getLogger(Socks5AuthHandler.class);
     private static final int MAX_AUTH_FAILURES_PER_IP = 20;
 
-    private static final ConcurrentHashMap<String, AtomicInteger> AUTH_FAILURES =
+    private static final long FAILURE_WINDOW_MS = 5 * 60 * 1000L;
+
+    /** Failure count and start time of the current window. */
+    private static final class Failures {
+        final long start = System.currentTimeMillis();
+        final AtomicInteger count = new AtomicInteger();
+
+        boolean expired() {
+            return System.currentTimeMillis() - start > FAILURE_WINDOW_MS;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, Failures> AUTH_FAILURES =
             new ConcurrentHashMap<>();
 
     private final CrimsonSocksParam param;
@@ -171,13 +183,15 @@ public class Socks5AuthHandler extends ChannelInboundHandlerAdapter {
     }
 
     private static boolean isRateLimited(ChannelHandlerContext ctx) {
-        AtomicInteger count = AUTH_FAILURES.get(clientAddress(ctx));
-        return count != null && count.get() >= MAX_AUTH_FAILURES_PER_IP;
+        Failures failures = AUTH_FAILURES.get(clientAddress(ctx));
+        return failures != null && !failures.expired()
+                && failures.count.get() >= MAX_AUTH_FAILURES_PER_IP;
     }
 
     private static void recordFailure(ChannelHandlerContext ctx) {
-        AUTH_FAILURES.computeIfAbsent(clientAddress(ctx), k -> new AtomicInteger())
-                .incrementAndGet();
+        AUTH_FAILURES.compute(clientAddress(ctx),
+                (k, old) -> old == null || old.expired() ? new Failures() : old)
+                .count.incrementAndGet();
     }
 
     private static void clearFailures(ChannelHandlerContext ctx) {

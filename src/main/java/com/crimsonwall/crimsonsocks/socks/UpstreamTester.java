@@ -75,6 +75,7 @@ public final class UpstreamTester {
         int timeout = Math.max(500, Math.min(timeoutMs, 60_000));
         java.net.Socket socket = null;
         try {
+            TargetPolicy.check(targetPort == 443, targetHost, targetPort);
             com.crimsonwall.crimsonsocks.socks.EgressRoute route =
                     com.crimsonwall.crimsonsocks.socks.EgressRoute.fromConfig(
                             param, ruleRoute, targetHost, targetPort);

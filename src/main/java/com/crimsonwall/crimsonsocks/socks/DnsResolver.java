@@ -58,6 +58,11 @@ public final class DnsResolver {
     private DnsResolver() {
     }
 
+    /** Stops the lookup threads when the add-on unloads. */
+    public static void shutdown() {
+        SYSTEM_LOOKUP_EXECUTOR.shutdownNow();
+    }
+
     /** Resolves all addresses for a host using the configured DNS policy with timeout. */
     public static List<InetAddress> resolveAll(CrimsonSocksParam param, String host)
             throws IOException {
@@ -313,11 +318,20 @@ public final class DnsResolver {
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.setSoTimeout(timeoutMs);
             InetAddress serverAddress = InetAddress.getByName(serverHost);
-            socket.send(new DatagramPacket(query, query.length,
-                    new InetSocketAddress(serverAddress, port)));
+            // A connected socket drops replies from other sources.
+            socket.connect(serverAddress, port);
+            socket.send(new DatagramPacket(query, query.length));
             byte[] buffer = new byte[4096];
             DatagramPacket response = new DatagramPacket(buffer, buffer.length);
-            socket.receive(response);
+            long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+            // Ignore replies with another query ID.
+            do {
+                if (System.nanoTime() > deadline) {
+                    throw new SocketTimeoutException();
+                }
+                response.setLength(buffer.length);
+                socket.receive(response);
+            } while (response.getLength() < 2 || buffer[0] != query[0] || buffer[1] != query[1]);
             byte[] data = new byte[response.getLength()];
             System.arraycopy(buffer, 0, data, 0, data.length);
             return parseAnswers(data, 0);

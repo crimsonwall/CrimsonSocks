@@ -111,8 +111,8 @@ public class CrimsonSocksAPI extends ApiImplementor {
         addApiAction(new ApiAction(ACTION_EXPORT_CA_CERT, new String[] {"path"}));
         addApiAction(new ApiAction(ACTION_EXPORT_STREAM,
                 new String[] {"id", "direction", "path"}, new String[] {"format"}));
-        addApiAction(new ApiAction(ACTION_TEST_UPSTREAM, new String[] {},
-                new String[] {"host", "port"}));
+        addApiAction(new ApiAction(ACTION_TEST_UPSTREAM, new String[] {"host"},
+                new String[] {"port"}));
         addApiAction(new ApiAction(ACTION_EXPORT_PROFILE, new String[] {"path"}));
         addApiAction(new ApiAction(ACTION_IMPORT_PROFILE, new String[] {"path"}));
         addApiAction(new ApiAction(ACTION_PROBE, new String[] {"host", "port"},
@@ -235,7 +235,11 @@ public class CrimsonSocksAPI extends ApiImplementor {
     }
 
     private ApiResponse handleActionTestUpstream(JSONObject params) throws ApiException {
-        String host = getParam(params, "host", "example.com");
+        // No default host. The test must not send traffic that the user did not ask for.
+        String host = getParam(params, "host", "");
+        if (host.isEmpty()) {
+            throw new ApiException(ApiException.Type.MISSING_PARAMETER, "host");
+        }
         int port = getParam(params, "port", 443);
         int timeout = Math.max(1000, extension.getParam().getConnectTimeoutMs());
         UpstreamTester.Result result = UpstreamTester.test(extension.getParam(), "", host, port,
@@ -404,6 +408,8 @@ public class CrimsonSocksAPI extends ApiImplementor {
             vals.put("enabled", String.valueOf(rule.isEnabled()));
             vals.put("inspect", String.valueOf(rule.isInspect()));
             vals.put("action", rule.isInspect() ? "INSPECT" : "PASS_THROUGH");
+            vals.put("tlsMode", rule.getTlsMode());
+            vals.put("route", rule.getRoute());
             list.addItem(new ApiResponseSet<>("rule", vals));
         }
         return list;
@@ -470,7 +476,9 @@ public class CrimsonSocksAPI extends ApiImplementor {
                         obj.optString("name", ""),
                         obj.optString("pattern", ""),
                         obj.optBoolean("enabled", true),
-                        obj.optBoolean("inspect", true));
+                        obj.optBoolean("inspect", true),
+                        obj.optString("tlsMode", HostRule.TLS_DEFAULT),
+                        obj.optString("route", ""));
                 if (!rule.isValidPattern()) {
                     throw new IllegalArgumentException("Invalid regex for rule " + rule.getName());
                 }

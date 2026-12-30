@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- TLS interception works. The add-on now finds the network extension, can call the certificate service and can open the leaf key store.
+- HTTP/2 is captured also when the upstream handshake is slow. Sites with only HTTP/1.1 work when the client offers HTTP/2.
+- TLS interception works through an HTTPS upstream proxy.
+- System and custom CA trust modes now check the host name.
+- UDP relay reaches remote hosts with the default bind address. It accepts datagrams only from the SOCKS client and from known targets.
+- UDP uses a route for each destination and no longer goes direct after a route error. Datagrams over 2048 bytes are not cut.
+- Request and response pairs stay correct after large messages and unknown methods. Chunk framing is removed from bodies.
+- Stored HTTP, WebSocket, UDP and chunk data count against the total capture limit.
+- HTTP/2 accepts large header blocks and limits the number of streams.
+- A failed PAC or system proxy lookup no longer goes direct. PAC lookup does not block network threads.
+- Global upstream credentials are not sent to other proxies.
+- The server refuses a non-loopback bind without authentication, also from automation and profiles.
+- The API keeps `tlsMode` and `route` of host rules. `testUpstream` needs a `host`.
+- IP targets get an IP subject name. Unencrypted PEM and PKCS#12 client certificates work.
+- History is written on a separate thread. A session change removes old History links.
+- Replay, probe and upstream test follow ZAP Safe and Protected mode.
+- Smaller fixes: authentication block time, needless restarts, host rule letter case, `MITM` rules, SNI rules, TLS 1.3 minimum, HAR text encoding and query redaction, custom DNS reply checks, README.
+
 ## [1.1.0] - 2026-12-29
 
 ### Fixed

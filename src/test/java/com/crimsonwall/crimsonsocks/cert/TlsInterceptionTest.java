@@ -2,6 +2,18 @@
  * CrimsonSocks - SOCKS5 proxy server for ZAP.
  *
  * Renico Koen / Crimson Wall / 2026.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 package com.crimsonwall.crimsonsocks.cert;
 
@@ -125,6 +137,76 @@ class TlsInterceptionTest {
             }
             server.disconnectAll();
         }
+    }
+
+    @Test
+    void interceptsThroughAnHttpsUpstreamProxy() throws Exception {
+        try (Upstream upstream = new Upstream(new String[] {"http/1.1"}, 0);
+                ServerSocket proxy = httpsProxy()) {
+            param.setUpstreamHost("127.0.0.1");
+            param.setUpstreamPort(proxy.getLocalPort());
+            param.setUpstreamMode(CrimsonSocksParam.UPSTREAM_HTTPS);
+            try (SSLSocket client = connect(upstream.port(), "http/1.1")) {
+                client.getOutputStream().write(
+                        ("GET /CW-proxy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                                .getBytes(StandardCharsets.US_ASCII));
+                client.getOutputStream().flush();
+                StreamSession session = awaitExchange();
+                assertTrue(session.getHttpExchanges().get(0).getResponseText()
+                        .endsWith("CW-h1-body"));
+            }
+        }
+    }
+
+    /** A minimal HTTPS proxy. It accepts one CONNECT and copies the bytes. */
+    private static ServerSocket httpsProxy() throws Exception {
+        KeyManagerFactory keys =
+                KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(FakeExtensionNetwork.keyStore("127.0.0.1"), CertificateUtils.getPassphrase());
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(keys.getKeyManagers(), null, null);
+        ServerSocket listener = context.getServerSocketFactory().createServerSocket(0);
+        daemon(() -> {
+            try (Socket down = listener.accept()) {
+                InputStream in = down.getInputStream();
+                ByteArrayOutputStream request = new ByteArrayOutputStream();
+                while (!request.toString(StandardCharsets.US_ASCII).endsWith("\r\n\r\n")) {
+                    request.write(in.read());
+                }
+                String target = request.toString(StandardCharsets.US_ASCII).split(" ")[1];
+                int colon = target.lastIndexOf(':');
+                try (Socket up = new Socket(target.substring(0, colon),
+                        Integer.parseInt(target.substring(colon + 1)))) {
+                    down.getOutputStream().write(
+                            "HTTP/1.1 200 OK\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    daemon(() -> copy(up, down));
+                    copy(down, up);
+                }
+            } catch (Exception e) {
+                // The test fails when no exchange arrives.
+            }
+        });
+        return listener;
+    }
+
+    private static void copy(Socket from, Socket to) {
+        try {
+            from.getInputStream().transferTo(new java.io.FilterOutputStream(to.getOutputStream()) {
+                @Override
+                public void write(byte[] b, int off, int len) throws java.io.IOException {
+                    out.write(b, off, len);
+                    out.flush();
+                }
+            });
+        } catch (Exception e) {
+            // One side closed the connection.
+        }
+    }
+
+    private static void daemon(Runnable work) {
+        Thread thread = new Thread(work);
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private StreamSession awaitExchange() throws Exception {
