@@ -39,7 +39,7 @@ Run tests with:
 
 ## Usage
 
-1. Install the `.zap` file in ZAP via the Marketplace or manually
+1. Download the `.zap` file from the [releases page](https://github.com/crimsonwall/CrimsonSocks/releases) and load it in ZAP via **File > Load Add-on File...**
 2. Configure via **Tools → Options → CrimsonSocks** (and **Host Rules**)
 3. Click **Start** in the CrimsonSocks panel (or enable the server in Options and save)
 4. Point your application at `127.0.0.1:1080` (SOCKS5/SOCKS4/UDP)
