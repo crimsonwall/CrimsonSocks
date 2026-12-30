@@ -348,7 +348,12 @@ public class StreamSession {
             chunkBytes = 0;
             udpBytes = 0;
         }
-        notifyCaptured(-freed);
+        // Also drop the raw buffers of this active stream. The server cannot evict an active
+        // stream, so without this a few large downloads can still pass the total capture cap.
+        // clearAndStop frees the bytes and stops further capture on this stream for its lifetime.
+        // The stream keeps relaying data; only its capture for inspection ends.
+        long rawFreed = captureUp.clearAndStop() + captureDown.clearAndStop();
+        notifyCaptured(-(freed + rawFreed));
     }
 
     /** Removes History links. The IDs belong to the old ZAP session. */
@@ -815,6 +820,22 @@ public class StreamSession {
 
         synchronized byte[] snapshot() {
             return Arrays.copyOf(data, length);
+        }
+
+        /**
+         * Frees the buffer and stops further capture on this stream.
+         *
+         * <p>The server calls this under memory pressure. The caller reports the freed bytes.
+         *
+         * @return the number of bytes that were held
+         */
+        synchronized long clearAndStop() {
+            long freed = length;
+            data = new byte[0];
+            length = 0;
+            maxBytes = 0;
+            truncated = true;
+            return freed;
         }
 
         void append(byte[] src, int offset, int len) {

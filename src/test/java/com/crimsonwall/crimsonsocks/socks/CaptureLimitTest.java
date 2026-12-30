@@ -63,4 +63,26 @@ class CaptureLimitTest {
         }
         assertTrue(server.getRetainedBytes() <= 1024 * 1024, "" + server.getRetainedBytes());
     }
+
+    @Test
+    void dropsRawBuffersOfAnActiveSessionOverTheCap() {
+        CrimsonSocksParam param = new CrimsonSocksParam();
+        // The per-direction buffer is 256 KiB. The total cap is smaller than two buffers.
+        param.setMaxTotalCaptureBytes(300 * 1024);
+        SocksServer server = new SocksServer(param);
+        StreamSession s = new StreamSession(null,
+                InetSocketAddress.createUnresolved("crimsonwall.com", 443),
+                StreamSession.Mode.INSPECT, 256 * 1024);
+        server.registerSession(s);
+        byte[] block = new byte[64 * 1024];
+        // Fill both raw directions past the total cap.
+        for (int i = 0; i < 8; i++) {
+            s.captureUp(block, 0, block.length);
+            s.captureDown(block, 0, block.length);
+        }
+        // The total stays within the cap, and the raw buffers were dropped.
+        assertTrue(server.getRetainedBytes() <= 300 * 1024, "" + server.getRetainedBytes());
+        assertEquals(0, s.getCaptureUpLength());
+        assertTrue(s.isCaptureUpTruncated());
+    }
 }
