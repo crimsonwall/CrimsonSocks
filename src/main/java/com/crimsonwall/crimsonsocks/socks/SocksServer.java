@@ -305,6 +305,10 @@ public class SocksServer {
         long max = param.getMaxTotalCaptureBytes();
         if (max > 0 && total > max) {
             evictOldestTerminal(source.getId(), total, max);
+            // Active sessions cannot be evicted. Drop the parsed data of the source instead.
+            if (retainedCaptureBytes.get() > max && delta > 0) {
+                source.trimRetained();
+            }
         }
     }
 
@@ -349,10 +353,7 @@ public class SocksServer {
 
     private boolean removeSessionInternal(StreamSession session, boolean notify) {
         if (sessions.remove(session.getId(), session)) {
-            retainedCaptureBytes.addAndGet(-session.getCapturedBytesTotal());
-            if (retainedCaptureBytes.get() < 0) {
-                retainedCaptureBytes.set(0);
-            }
+            retainedCaptureBytes.addAndGet(-session.detach());
             if (notify) {
                 notifyRemoved(session);
             }
@@ -388,6 +389,18 @@ public class SocksServer {
     /** Legacy helper kept for callers that only have a session reference. */
     public void unregisterSession(StreamSession session) {
         finishSession(session, StreamSession.State.CLOSED, null);
+    }
+
+    /** Returns the bytes that all retained sessions hold. */
+    long getRetainedBytes() {
+        return retainedCaptureBytes.get();
+    }
+
+    /** Removes the History links of all sessions. */
+    public void clearHistoryIds() {
+        for (StreamSession s : sessions.values()) {
+            s.clearHistoryIds();
+        }
     }
 
     public void updateSession(StreamSession session) {
@@ -515,7 +528,6 @@ public class SocksServer {
         for (StreamSession s : all) {
             removeSessionInternal(s, true);
         }
-        retainedCaptureBytes.set(0);
     }
 
     /** Legacy clear operation: removes closed history and disconnects active sessions. */

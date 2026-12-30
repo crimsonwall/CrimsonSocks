@@ -1,0 +1,54 @@
+/*
+ * CrimsonSocks - SOCKS5 proxy server for ZAP.
+ *
+ * Renico Koen / Crimson Wall / 2026.
+ */
+package com.crimsonwall.crimsonsocks.socks;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
+import java.net.InetSocketAddress;
+import org.junit.jupiter.api.Test;
+
+/** Checks that parsed data counts against the total capture limit. */
+class CaptureLimitTest {
+
+    private static StreamSession session() {
+        return new StreamSession(null, InetSocketAddress.createUnresolved("crimsonwall.com", 443),
+                StreamSession.Mode.INSPECT, 1024);
+    }
+
+    @Test
+    void countsExchangesAndEvictsClosedSessions() {
+        CrimsonSocksParam param = new CrimsonSocksParam();
+        param.setMaxTotalCaptureBytes(1024 * 1024);
+        SocksServer server = new SocksServer(param);
+        for (int i = 0; i < 20; i++) {
+            StreamSession s = session();
+            server.registerSession(s);
+            byte[] body = new byte[100 * 1024];
+            s.addHttpExchange(body, body, "CW-exchange");
+            s.addWebSocketMessage(true, "Binary", body, false);
+            server.finishSession(s, StreamSession.State.CLOSED, null);
+        }
+        assertTrue(server.getRetainedBytes() <= 1024 * 1024, "" + server.getRetainedBytes());
+        assertTrue(server.getSessionCount() < 20);
+        server.clearHistory();
+        assertEquals(0, server.getRetainedBytes());
+    }
+
+    @Test
+    void limitsOneActiveSession() {
+        CrimsonSocksParam param = new CrimsonSocksParam();
+        param.setMaxTotalCaptureBytes(1024 * 1024);
+        SocksServer server = new SocksServer(param);
+        StreamSession s = session();
+        server.registerSession(s);
+        for (int i = 0; i < 500; i++) {
+            s.addWebSocketMessage(true, "Binary", new byte[200 * 1024], false);
+        }
+        assertTrue(server.getRetainedBytes() <= 1024 * 1024, "" + server.getRetainedBytes());
+    }
+}

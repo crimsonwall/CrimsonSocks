@@ -23,6 +23,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http2.DefaultHttp2FrameReader;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersDecoder;
 import io.netty.handler.codec.http2.Http2Exception;
 import io.netty.handler.codec.http2.Http2Flags;
 import io.netty.handler.codec.http2.Http2FrameListener;
@@ -33,6 +34,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -50,6 +52,11 @@ public class Http2Reassembler {
 
     private static final Logger LOGGER = LogManager.getLogger(Http2Reassembler.class);
     private static final int MAX_BODY_SIZE = 10 * 1024 * 1024;
+    private static final int MAX_HEADER_LIST_SIZE = 256 * 1024;
+    private static final int MAX_HEADER_TABLE_SIZE = 64 * 1024;
+    private static final int MAX_FRAME_SIZE = 0xFFFFFF;
+    private static final int MAX_STREAMS = 1000;
+    private static final long MAX_BUFFERED_BYTES = 32L * 1024 * 1024;
     private static final byte[] CLIENT_PREFACE =
             "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
 
@@ -64,6 +71,7 @@ public class Http2Reassembler {
     private final StreamDecoder responseDecoder;
     private final Map<Integer, ExchangeBuilder> streams = new HashMap<>();
     private final Map<Integer, WebSocketReassembler> wsStreams = new HashMap<>();
+    private long bufferedBytes;
     private volatile boolean closed;
 
     public Http2Reassembler(ExchangeListener listener) {
@@ -108,7 +116,18 @@ public class Http2Reassembler {
         if (closed) {
             return;
         }
-        ExchangeBuilder builder = streams.computeIfAbsent(streamId, ExchangeBuilder::new);
+        ExchangeBuilder builder = streams.get(streamId);
+        if (builder == null) {
+            // Only a request opens a stream. This stops a server that sends unknown stream IDs.
+            if (!request || headers.method() == null) {
+                return;
+            }
+            if (streams.size() >= MAX_STREAMS) {
+                drop(Collections.min(streams.keySet()));
+            }
+            builder = new ExchangeBuilder(streamId);
+            streams.put(streamId, builder);
+        }
         if (request) {
             if (headers.method() != null) {
                 builder.method = headers.method().toString();
@@ -143,7 +162,7 @@ public class Http2Reassembler {
                 builder.responseEndStream = endStream;
                 if (builder.webSocket && code >= 200 && code < 300) {
                     builder.emitted = true;
-                    streams.remove(streamId);
+                    drop(streamId);
                     WebSocketReassembler ws = new WebSocketReassembler(webSocketListener);
                     wsStreams.put(streamId, ws);
                     byte[] reqBytes = buildRequest(builder);
@@ -192,16 +211,19 @@ public class Http2Reassembler {
         if (builder == null) {
             return;
         }
+        boolean fits = bufferedBytes + data.length <= MAX_BUFFERED_BYTES;
         if (request) {
-            if (builder.requestBody.size() + data.length <= MAX_BODY_SIZE) {
+            if (fits && builder.requestBody.size() + data.length <= MAX_BODY_SIZE) {
                 builder.requestBody.write(data, 0, data.length);
+                bufferedBytes += data.length;
             }
             if (endStream) {
                 builder.requestEndStream = true;
             }
         } else {
-            if (builder.responseBody.size() + data.length <= MAX_BODY_SIZE) {
+            if (fits && builder.responseBody.size() + data.length <= MAX_BODY_SIZE) {
                 builder.responseBody.write(data, 0, data.length);
+                bufferedBytes += data.length;
             }
             if (endStream) {
                 builder.responseEndStream = true;
@@ -210,8 +232,16 @@ public class Http2Reassembler {
         maybeEmit(builder);
     }
 
+    /** Removes a stream and releases its share of the buffer limit. */
+    private void drop(int streamId) {
+        ExchangeBuilder builder = streams.remove(streamId);
+        if (builder != null) {
+            bufferedBytes -= builder.requestBody.size() + builder.responseBody.size();
+        }
+    }
+
     private synchronized void handleReset(int streamId) {
-        streams.remove(streamId);
+        drop(streamId);
         WebSocketReassembler ws = wsStreams.remove(streamId);
         if (ws != null) {
             ws.onStreamClosed();
@@ -223,7 +253,7 @@ public class Http2Reassembler {
             return;
         }
         builder.emitted = true;
-        streams.remove(builder.streamId);
+        drop(builder.streamId);
         byte[] request = buildRequest(builder);
         byte[] response = buildResponse(builder);
         if (request != null && response != null) {
@@ -365,7 +395,7 @@ public class Http2Reassembler {
     private static final class StreamDecoder implements Http2FrameListener {
         private final boolean requestDirection;
         private final Http2Reassembler owner;
-        private final Http2FrameReader frameReader = new DefaultHttp2FrameReader(false);
+        private final Http2FrameReader frameReader = createReader();
         private final EmbeddedChannel contextChannel =
                 new EmbeddedChannel(new ChannelInboundHandlerAdapter());
         private byte[] data = new byte[0];
@@ -377,6 +407,23 @@ public class Http2Reassembler {
             this.requestDirection = requestDirection;
             this.owner = owner;
             this.prefaceChecked = !requestDirection;
+        }
+
+        /**
+         * The reader accepts the largest sizes that a peer can negotiate. It only observes, so it
+         * does not need to follow the SETTINGS exchange.
+         */
+        private static Http2FrameReader createReader() {
+            DefaultHttp2HeadersDecoder headers =
+                    new DefaultHttp2HeadersDecoder(false, MAX_HEADER_LIST_SIZE);
+            DefaultHttp2FrameReader reader = new DefaultHttp2FrameReader(headers);
+            try {
+                headers.maxHeaderTableSize(MAX_HEADER_TABLE_SIZE);
+                reader.configuration().frameSizePolicy().maxFrameSize(MAX_FRAME_SIZE);
+            } catch (Http2Exception e) {
+                LOGGER.debug("Could not set HTTP/2 reader limits: {}", e.toString());
+            }
+            return reader;
         }
 
         synchronized void feed(byte[] source, int offset, int len) {

@@ -21,10 +21,11 @@ import io.netty.channel.Channel;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -56,7 +57,7 @@ public class StreamSession {
         private final byte[] response;
         private final String summary;
         private final Instant time;
-        private final int historyId;
+        private volatile int historyId;
 
         HttpExchange(byte[] request, byte[] response, String summary, int historyId) {
             this.request = copyBounded(request, MAX_STORED_BYTES);
@@ -90,6 +91,10 @@ public class StreamSession {
 
         public Instant getTime() {
             return time;
+        }
+
+        private long size() {
+            return (long) request.length + response.length;
         }
 
         /** ZAP History ID for this exchange, or <= 0 if not published to History. */
@@ -159,6 +164,10 @@ public class StreamSession {
             return new String(payload, StandardCharsets.UTF_8);
         }
     }
+
+    private static final long MAX_EXCHANGE_BYTES = 8L * 1024 * 1024;
+    private static final long MAX_WEBSOCKET_BYTES = 8L * 1024 * 1024;
+    private static final long MAX_UDP_BYTES = 4L * 1024 * 1024;
 
     /** Recorded capture chunk boundary and timestamp for wire-faithful PCAP export. */
     public static final class CaptureChunk {
@@ -233,8 +242,17 @@ public class StreamSession {
     private final AtomicLong bytesUp;
     private final AtomicLong bytesDown;
     private final AtomicBoolean closeNotified = new AtomicBoolean(false);
-    private final List<HttpExchange> httpExchanges = new CopyOnWriteArrayList<>();
-    private final List<WebSocketMessage> webSocketMessages = new CopyOnWriteArrayList<>();
+    // These four stores and their byte counters are guarded by "stores".
+    private final Object stores = new Object();
+    private final Deque<HttpExchange> httpExchanges = new ArrayDeque<>();
+    private final Deque<WebSocketMessage> webSocketMessages = new ArrayDeque<>();
+    private long exchangeBytes;
+    private long webSocketBytes;
+    private long chunkBytes;
+    private long udpBytes;
+    // All bytes that this session holds. The server adds them to its total.
+    private long retainedBytes;
+    private boolean detached;
 
     private volatile Mode mode;
     private volatile Instant endTime;
@@ -251,8 +269,8 @@ public class StreamSession {
     private volatile String tlsPolicy = "DEFAULT";
     private volatile String egressRoute = "";
     private volatile String ruleRoute = "";
-    private final List<CaptureChunk> captureChunks = new CopyOnWriteArrayList<>();
-    private final List<UdpDatagram> udpDatagrams = new CopyOnWriteArrayList<>();
+    private final Deque<CaptureChunk> captureChunks = new ArrayDeque<>();
+    private final Deque<UdpDatagram> udpDatagrams = new ArrayDeque<>();
     private volatile boolean udp;
     private volatile Channel clientChannel;
     private volatile Channel upstreamChannel;
@@ -286,9 +304,52 @@ public class StreamSession {
     }
 
     private void notifyCaptured(long delta) {
-        LongConsumer listener = captureListener;
-        if (listener != null && delta > 0) {
+        LongConsumer listener;
+        synchronized (stores) {
+            if (detached || delta == 0) {
+                return;
+            }
+            retainedBytes += delta;
+            listener = captureListener;
+        }
+        // Call outside the lock, because the server can evict other sessions.
+        if (listener != null) {
             listener.accept(delta);
+        }
+    }
+
+    /** Stops the byte accounting and returns the bytes that the server must subtract. */
+    long detach() {
+        synchronized (stores) {
+            detached = true;
+            captureListener = null;
+            return retainedBytes;
+        }
+    }
+
+    /** Drops the parsed stores. Raw capture buffers stay. */
+    void trimRetained() {
+        long freed;
+        synchronized (stores) {
+            freed = exchangeBytes + webSocketBytes + chunkBytes + udpBytes;
+            httpExchanges.clear();
+            webSocketMessages.clear();
+            captureChunks.clear();
+            udpDatagrams.clear();
+            exchangeBytes = 0;
+            webSocketBytes = 0;
+            chunkBytes = 0;
+            udpBytes = 0;
+        }
+        notifyCaptured(-freed);
+    }
+
+    /** Removes History links. The IDs belong to the old ZAP session. */
+    public void clearHistoryIds() {
+        synchronized (stores) {
+            for (HttpExchange exchange : httpExchanges) {
+                exchange.historyId = -1;
+            }
         }
     }
 
@@ -513,37 +574,48 @@ public class StreamSession {
     }
 
     public List<CaptureChunk> getCaptureChunks() {
-        return new ArrayList<>(captureChunks);
+        synchronized (stores) {
+            return new ArrayList<>(captureChunks);
+        }
     }
 
     public void addCaptureChunk(boolean clientToServer, byte[] data, int offset, int length) {
         if (length <= 0) {
             return;
         }
-        long stored = 0;
-        for (CaptureChunk c : captureChunks) {
-            stored += c.getData().length;
-        }
         long limit = Math.max(65536L, (long) maxCaptureBytes * 2L);
-        if (stored + length > limit || captureChunks.size() >= 10000) {
-            return;
+        synchronized (stores) {
+            if (chunkBytes + length > limit || captureChunks.size() >= 10000) {
+                return;
+            }
+            byte[] copy = new byte[length];
+            System.arraycopy(data, offset, copy, 0, length);
+            captureChunks.add(new CaptureChunk(Instant.now(), clientToServer, copy));
+            chunkBytes += length;
         }
-        byte[] copy = new byte[length];
-        System.arraycopy(data, offset, copy, 0, length);
-        captureChunks.add(new CaptureChunk(Instant.now(), clientToServer, copy));
+        notifyCaptured(length);
     }
 
     public List<UdpDatagram> getUdpDatagrams() {
-        return new ArrayList<>(udpDatagrams);
+        synchronized (stores) {
+            return new ArrayList<>(udpDatagrams);
+        }
     }
 
     public void addUdpDatagram(boolean clientToServer, InetSocketAddress clientAddress,
             InetSocketAddress remoteAddress, byte[] payload) {
-        if (udpDatagrams.size() >= 2000 || payload == null) {
+        if (payload == null) {
             return;
         }
-        udpDatagrams.add(new UdpDatagram(Instant.now(), clientToServer, clientAddress,
-                remoteAddress, Arrays.copyOf(payload, payload.length)));
+        synchronized (stores) {
+            if (udpDatagrams.size() >= 2000 || udpBytes + payload.length > MAX_UDP_BYTES) {
+                return;
+            }
+            udpDatagrams.add(new UdpDatagram(Instant.now(), clientToServer, clientAddress,
+                    remoteAddress, Arrays.copyOf(payload, payload.length)));
+            udpBytes += payload.length;
+        }
+        notifyCaptured(payload.length);
     }
 
     public Channel getClientChannel() {
@@ -603,9 +675,11 @@ public class StreamSession {
         return captureDown.isTruncated();
     }
 
-    /** Returns the raw bytes currently retained for both directions combined. */
+    /** Returns all bytes that this session holds. */
     public long getCapturedBytesTotal() {
-        return (long) captureUp.length() + captureDown.length();
+        synchronized (stores) {
+            return retainedBytes;
+        }
     }
 
     public int getMaxCaptureBytes() {
@@ -619,7 +693,9 @@ public class StreamSession {
     }
 
     public List<HttpExchange> getHttpExchanges() {
-        return new ArrayList<>(httpExchanges);
+        synchronized (stores) {
+            return new ArrayList<>(httpExchanges);
+        }
     }
 
     public void addHttpExchange(byte[] request, byte[] response, String summary) {
@@ -627,26 +703,52 @@ public class StreamSession {
     }
 
     public void addHttpExchange(byte[] request, byte[] response, String summary, int historyId) {
-        if (httpExchanges.size() >= 100) {
-            httpExchanges.remove(0);
+        HttpExchange exchange = new HttpExchange(request, response, summary, historyId);
+        long delta;
+        synchronized (stores) {
+            long before = exchangeBytes;
+            httpExchanges.add(exchange);
+            exchangeBytes += exchange.size();
+            while (httpExchanges.size() > 100
+                    || (exchangeBytes > MAX_EXCHANGE_BYTES && httpExchanges.size() > 1)) {
+                exchangeBytes -= httpExchanges.removeFirst().size();
+            }
+            delta = exchangeBytes - before;
         }
-        httpExchanges.add(new HttpExchange(request, response, summary, historyId));
+        notifyCaptured(delta);
     }
 
     public void clearHttpExchanges() {
-        httpExchanges.clear();
+        long freed;
+        synchronized (stores) {
+            freed = exchangeBytes;
+            httpExchanges.clear();
+            exchangeBytes = 0;
+        }
+        notifyCaptured(-freed);
     }
 
     public List<WebSocketMessage> getWebSocketMessages() {
-        return new ArrayList<>(webSocketMessages);
+        synchronized (stores) {
+            return new ArrayList<>(webSocketMessages);
+        }
     }
 
     public void addWebSocketMessage(boolean clientToServer, String type, byte[] payload,
             boolean control) {
-        if (webSocketMessages.size() >= 500) {
-            webSocketMessages.remove(0);
+        WebSocketMessage message = new WebSocketMessage(clientToServer, type, payload, control);
+        long delta;
+        synchronized (stores) {
+            long before = webSocketBytes;
+            webSocketMessages.add(message);
+            webSocketBytes += message.payload.length;
+            while (webSocketMessages.size() > 500
+                    || (webSocketBytes > MAX_WEBSOCKET_BYTES && webSocketMessages.size() > 1)) {
+                webSocketBytes -= webSocketMessages.removeFirst().payload.length;
+            }
+            delta = webSocketBytes - before;
         }
-        webSocketMessages.add(new WebSocketMessage(clientToServer, type, payload, control));
+        notifyCaptured(delta);
     }
 
     /** Returns a display string for the target host:port. */

@@ -142,9 +142,15 @@ public class InspectionPipeline {
             session.setDetectedProtocol("HTTP/2");
         }
 
+        private void sessionChanged() {
+            if (server != null) {
+                server.updateSession(session);
+            }
+        }
+
         void onHttp2Exchange(byte[] request, byte[] response) {
             HistoryPublisher.publish(request, response, host, scheme(), session,
-                    param.isFeedHistory());
+                    param.isFeedHistory(), this::sessionChanged);
         }
 
         void onHttp1Exchange(byte[] request, byte[] response) {
@@ -157,7 +163,7 @@ public class InspectionPipeline {
                 webSocketReassembler = ws;
                 session.setDetectedProtocol("WebSocket");
                 HistoryPublisher.publish(request, response, host, scheme(), session,
-                        param.isFeedHistory());
+                        param.isFeedHistory(), this::sessionChanged);
                 if (leftoverRequest.length > 0) {
                     ws.feedRequestBytes(leftoverRequest, 0, leftoverRequest.length);
                 }
@@ -168,7 +174,7 @@ public class InspectionPipeline {
             }
             session.setDetectedProtocol(http2Active ? "HTTP/2" : (tlsActive ? "HTTP/TLS" : "HTTP"));
             HistoryPublisher.publish(request, response, host, scheme(), session,
-                    param.isFeedHistory());
+                    param.isFeedHistory(), this::sessionChanged);
         }
 
         void onWebSocketMessage(boolean clientToServer, String type, byte[] payload,

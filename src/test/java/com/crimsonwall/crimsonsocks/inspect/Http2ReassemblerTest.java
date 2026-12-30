@@ -112,4 +112,34 @@ class Http2ReassemblerTest {
         r.feedResponseBytes(bytes, 0, bytes.length);
         assertEquals(1, exchanges.size());
     }
+
+    @Test
+    void acceptsAHeaderBlockOver8KiB() {
+        ByteArrayOutputStream headers = new ByteArrayOutputStream();
+        literalHeader(headers, ":method", "GET");
+        literalHeader(headers, ":path", "/CW-cookie");
+        literalHeader(headers, ":scheme", "https");
+        literalHeader(headers, ":authority", "crimsonwall.com");
+        // A literal value of 12000 bytes. The length uses the HPACK integer form.
+        headers.write(0);
+        headers.write(6);
+        headers.writeBytes("cookie".getBytes(StandardCharsets.US_ASCII));
+        headers.write(127);
+        int rest = 12000 - 127;
+        while (rest >= 128) {
+            headers.write((rest % 128) + 128);
+            rest /= 128;
+        }
+        headers.write(rest);
+        headers.writeBytes("a".repeat(12000).getBytes(StandardCharsets.US_ASCII));
+        ByteArrayOutputStream req = new ByteArrayOutputStream();
+        req.writeBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        req.writeBytes(frame(0x01, 0x05, 1, headers.toByteArray()));
+        List<String> exchanges = new ArrayList<>();
+        Http2Reassembler r = new Http2Reassembler((q, p) -> exchanges.add("ok"));
+        r.feedRequestBytes(req.toByteArray(), 0, req.size());
+        byte[] resp = responseStream();
+        r.feedResponseBytes(resp, 0, resp.length);
+        assertEquals(1, exchanges.size());
+    }
 }

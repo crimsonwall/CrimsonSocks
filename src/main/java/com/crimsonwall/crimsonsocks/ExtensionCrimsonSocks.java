@@ -19,6 +19,7 @@ package com.crimsonwall.crimsonsocks;
 
 import com.crimsonwall.crimsonsocks.api.CrimsonSocksAPI;
 import com.crimsonwall.crimsonsocks.cert.ZapCertProvider;
+import com.crimsonwall.crimsonsocks.inspect.HistoryPublisher;
 import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import com.crimsonwall.crimsonsocks.config.HostRule;
 import com.crimsonwall.crimsonsocks.config.HostRuleStorage;
@@ -42,6 +43,8 @@ import javax.swing.ImageIcon;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.control.Control;
+import org.parosproxy.paros.extension.SessionChangedListener;
+import org.parosproxy.paros.model.Session;
 import org.parosproxy.paros.extension.ExtensionAdaptor;
 import org.parosproxy.paros.extension.ExtensionHook;
 import org.parosproxy.paros.view.View;
@@ -98,6 +101,8 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         LOGGER.info("CrimsonSocks hooked; TLS interception available: {}",
                 ok ? "yes" : "no (" + provider.getLastError() + ")");
 
+        extensionHook.addSessionListener(new SessionReset());
+
         if (hasView()) {
             CrimsonSocksPanel panel = getSocksPanel();
             extensionHook.getHookView().addStatusPanel(panel);
@@ -112,6 +117,32 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
             LOGGER.info("CrimsonSocks API registered");
         } catch (Exception e) {
             LOGGER.warn("Failed to register API", e);
+        }
+    }
+
+    /** History IDs are only valid in the ZAP session that made them. */
+    private final class SessionReset implements SessionChangedListener {
+        @Override
+        public void sessionAboutToChange(Session session) {
+            HistoryPublisher.discardPending();
+        }
+
+        @Override
+        public void sessionChanged(Session session) {
+            SocksServer server = socksServer;
+            if (server != null) {
+                server.clearHistoryIds();
+            }
+        }
+
+        @Override
+        public void sessionScopeChanged(Session session) {
+            // Nothing to do.
+        }
+
+        @Override
+        public void sessionModeChanged(Control.Mode mode) {
+            // Replay and probe read the mode when they run.
         }
     }
 

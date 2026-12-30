@@ -82,4 +82,47 @@ class HttpReassemblerTest {
         assertEquals(1, exchanges.size());
         assertEquals(true, exchanges.get(0).startsWith("HTTP/1.1 201"));
     }
+
+    private static List<String> pairs(HttpReassembler[] out) {
+        List<String> exchanges = new ArrayList<>();
+        out[0] = new HttpReassembler("x", (req, resp) -> exchanges.add(
+                new String(req, StandardCharsets.ISO_8859_1).split("\r\n")[0] + " <= "
+                        + new String(resp, StandardCharsets.ISO_8859_1)));
+        return exchanges;
+    }
+
+    @Test
+    void keepsPairsAfterAnOversizeResponse() {
+        HttpReassembler[] r = new HttpReassembler[1];
+        List<String> exchanges = pairs(r);
+        feedChunks(r[0], true, "GET /CW-big HTTP/1.1\r\nHost: x\r\n\r\n"
+                + "GET /CW-two HTTP/1.1\r\nHost: x\r\n\r\n", 1000);
+        feedChunks(r[0], false, "HTTP/1.1 200 OK\r\nContent-Length: 11000000\r\n\r\n", 1000);
+        feedChunks(r[0], false, "a".repeat(11_000_000), 65536);
+        feedChunks(r[0], false, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo", 1000);
+        assertEquals(1, exchanges.size());
+        assertEquals(true, exchanges.get(0).startsWith("GET /CW-two"));
+        assertEquals(true, exchanges.get(0).endsWith("two"));
+    }
+
+    @Test
+    void pairsAnyMethodToken() {
+        HttpReassembler[] r = new HttpReassembler[1];
+        List<String> exchanges = pairs(r);
+        feedChunks(r[0], true, "PROPFIND /CW-dav HTTP/1.1\r\nHost: x\r\n\r\n", 3);
+        feedChunks(r[0], false, "HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n", 3);
+        assertEquals(1, exchanges.size());
+        assertEquals(true, exchanges.get(0).startsWith("PROPFIND /CW-dav"));
+    }
+
+    @Test
+    void removesChunkFraming() {
+        HttpReassembler[] r = new HttpReassembler[1];
+        List<String> exchanges = pairs(r);
+        feedChunks(r[0], true, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 100);
+        feedChunks(r[0], false, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+                + "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 7);
+        assertEquals("GET / HTTP/1.1 <= HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"
+                + "Content-Length: 5\r\n\r\nabcde", exchanges.get(0));
+    }
 }

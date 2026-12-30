@@ -17,6 +17,7 @@
  */
 package com.crimsonwall.crimsonsocks.inspect;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -34,18 +35,15 @@ public class HttpReassembler {
 
     private static final Logger LOGGER = LogManager.getLogger(HttpReassembler.class);
     private static final int MAX_HTTP_SIZE = 10 * 1024 * 1024;
-    private static final byte[][] REQUEST_METHOD_PREFIXES = {
-            "GET ".getBytes(StandardCharsets.US_ASCII),
-            "POST ".getBytes(StandardCharsets.US_ASCII),
-            "PUT ".getBytes(StandardCharsets.US_ASCII),
-            "DELETE ".getBytes(StandardCharsets.US_ASCII),
-            "HEAD ".getBytes(StandardCharsets.US_ASCII),
-            "OPTIONS ".getBytes(StandardCharsets.US_ASCII),
-            "PATCH ".getBytes(StandardCharsets.US_ASCII),
-            "CONNECT ".getBytes(StandardCharsets.US_ASCII),
-            "TRACE ".getBytes(StandardCharsets.US_ASCII)
-    };
+    private static final int MAX_HEADER_SIZE = 256 * 1024;
+    private static final int MAX_METHOD_LENGTH = 32;
+    private static final int MAX_PENDING = 256;
+    private static final long MAX_PENDING_BYTES = 32L * 1024 * 1024;
+    // Marks a message that was too large to keep. It holds the place of the pair.
+    private static final byte[] DROPPED = new byte[0];
     private static final byte[] HTTP_PREFIX = "HTTP/".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CRLF = {'\r', '\n'};
+    private static final byte[] HEADER_END = {'\r', '\n', '\r', '\n'};
 
     /** Receives complete request/response byte pairs. */
     public interface ExchangeListener {
@@ -58,6 +56,9 @@ public class HttpReassembler {
     private final MutableBuffer responseBuffer = new MutableBuffer();
     private final Deque<byte[]> pendingRequests = new ArrayDeque<>();
     private final Deque<byte[]> pendingResponses = new ArrayDeque<>();
+    private long skipRequestBytes;
+    private long skipResponseBytes;
+    private boolean sawMessage;
     private volatile String scheme = "http";
     private volatile boolean closed;
     private volatile boolean stopped;
@@ -85,10 +86,29 @@ public class HttpReassembler {
         if (closed || stopped || length <= 0) {
             return;
         }
-        if (requestBuffer.length() == 0 && !isPotentialRequestStart(data, offset, length)) {
-            return; // not an HTTP request stream (e.g. TLS ciphertext or binary protocol)
+        int skip = (int) Math.min(skipRequestBytes, length);
+        skipRequestBytes -= skip;
+        offset += skip;
+        length -= skip;
+        if (requestBuffer.length() == 0) {
+            // Some clients send an extra line end after a body.
+            while (length > 0 && (data[offset] == '\r' || data[offset] == '\n')) {
+                offset++;
+                length--;
+            }
+            if (length > 0 && !isPotentialRequestStart(data, offset, length)) {
+                // After an HTTP message, unknown bytes break the pairing. Stop then.
+                if (sawMessage) {
+                    abandon();
+                }
+                return;
+            }
+        }
+        if (length <= 0) {
+            return;
         }
         if (!requestBuffer.appendBounded(data, offset, length, MAX_HTTP_SIZE)) {
+            abandon();
             return;
         }
         tryParseRequests();
@@ -98,13 +118,34 @@ public class HttpReassembler {
         if (closed || stopped || length <= 0) {
             return;
         }
+        int skip = (int) Math.min(skipResponseBytes, length);
+        skipResponseBytes -= skip;
+        offset += skip;
+        length -= skip;
+        if (length <= 0) {
+            return;
+        }
         if (responseBuffer.length() == 0 && !isPotentialResponseStart(data, offset, length)) {
+            if (sawMessage) {
+                abandon();
+            }
             return; // not an HTTP response stream
         }
         if (!responseBuffer.appendBounded(data, offset, length, MAX_HTTP_SIZE)) {
+            abandon();
             return;
         }
         tryParseResponses(false);
+    }
+
+    /** Stops reassembly for this connection. A wrong pair is worse than no pair. */
+    private void abandon() {
+        LOGGER.debug("HTTP reassembly stopped for {}", hostname);
+        stopped = true;
+        requestBuffer.clear();
+        responseBuffer.clear();
+        pendingRequests.clear();
+        pendingResponses.clear();
     }
 
     /** Called when the stream closes: flushes close-delimited responses. */
@@ -122,6 +163,9 @@ public class HttpReassembler {
         responseBuffer.clear();
         pendingRequests.clear();
         pendingResponses.clear();
+        skipRequestBytes = 0;
+        skipResponseBytes = 0;
+        sawMessage = false;
         stopped = false;
     }
 
@@ -149,7 +193,7 @@ public class HttpReassembler {
     }
 
     private void tryParseRequests() {
-        while (true) {
+        while (!stopped) {
             byte[] buf = requestBuffer.array();
             int len = requestBuffer.length();
             if (len < 16) {
@@ -157,57 +201,81 @@ public class HttpReassembler {
             }
             HeaderInfo info = parseHeaders(buf, len, true);
             if (info == null) {
+                // The header block is complete but invalid, or it is too large.
+                if (indexOf(buf, len, HEADER_END, 0) >= 0 || len > MAX_HEADER_SIZE) {
+                    abandon();
+                }
                 return;
             }
-            int end = -1;
+            byte[] complete;
+            long end;
             if (info.chunked) {
-                end = findChunkedEnd(buf, len, info.bodyStart);
-                if (end < 0) {
+                int chunkedEnd = findChunkedEnd(buf, len, info.bodyStart);
+                if (chunkedEnd < 0) {
                     return;
                 }
-            } else if (info.contentLength >= 0) {
-                long total = (long) info.bodyStart + info.contentLength;
-                if (total > MAX_HTTP_SIZE) {
-                    requestBuffer.clear();
-                    return;
-                }
-                if (len < total) {
-                    return;
-                }
-                end = (int) total;
+                end = chunkedEnd;
+                complete = dechunk(buf, chunkedEnd, info.bodyStart);
             } else {
-                end = info.bodyStart;
-            }
-            if (end > 0) {
-                byte[] complete = Arrays.copyOf(buf, end);
-                requestBuffer.removePrefix(end);
-                pendingRequests.add(complete);
-                pairAvailable();
-                if (stopped) {
+                end = info.bodyStart + Math.max(0, info.contentLength);
+                if (end > MAX_HTTP_SIZE) {
+                    // Skip the body. The placeholder keeps the order of the pairs.
+                    skipRequestBytes = Math.max(0, end - len);
+                    requestBuffer.removePrefix((int) Math.min(end, len));
+                    queueRequest(DROPPED);
+                    continue;
+                }
+                if (len < end) {
                     return;
                 }
-            } else {
-                return;
+                complete = Arrays.copyOf(buf, (int) end);
             }
+            requestBuffer.removePrefix((int) end);
+            queueRequest(complete);
+        }
+    }
+
+    private void queueRequest(byte[] request) {
+        sawMessage = true;
+        pendingRequests.add(request);
+        pairAvailable();
+        checkPendingLimits();
+    }
+
+    private void queueResponse(byte[] response) {
+        sawMessage = true;
+        pendingResponses.add(response);
+        pairAvailable();
+        checkPendingLimits();
+    }
+
+    private void checkPendingLimits() {
+        long bytes = 0;
+        for (byte[] b : pendingRequests) {
+            bytes += b.length;
+        }
+        for (byte[] b : pendingResponses) {
+            bytes += b.length;
+        }
+        if (bytes > MAX_PENDING_BYTES || pendingRequests.size() > MAX_PENDING
+                || pendingResponses.size() > MAX_PENDING) {
+            abandon();
         }
     }
 
     private void tryParseResponses(boolean closeDelimited) {
-        while (true) {
+        while (!stopped) {
             byte[] buf = responseBuffer.array();
             int len = responseBuffer.length();
-            if (len < 12) {
-                if (!closeDelimited) {
-                    return;
-                }
-                if (len == 0) {
-                    return;
-                }
+            if (len == 0 || (len < 12 && !closeDelimited)) {
+                return;
             }
             HeaderInfo info = parseHeaders(buf, len, false);
             if (info == null) {
-                if (closeDelimited && len > 0) {
+                if (closeDelimited) {
                     responseBuffer.clear();
+                } else if (indexOf(buf, len, HEADER_END, 0) >= 0 || len > MAX_HEADER_SIZE) {
+                    abandon();
                 }
                 return;
             }
@@ -217,77 +285,119 @@ public class HttpReassembler {
             }
             boolean headResponse = !pendingRequests.isEmpty()
                     && isHeadRequest(pendingRequests.peekFirst());
-            int end;
-            if (info.chunked) {
-                if (headResponse) {
-                    end = info.bodyStart;
-                } else {
-                    end = findChunkedEnd(buf, len, info.bodyStart);
-                    if (end < 0) {
-                        if (!closeDelimited) {
-                            return;
-                        }
-                        end = len;
+            boolean noBody = headResponse || info.statusCode == 204 || info.statusCode == 304
+                    || info.statusCode == 101;
+            byte[] complete;
+            long end;
+            if (noBody) {
+                end = info.bodyStart;
+                complete = Arrays.copyOf(buf, info.bodyStart);
+            } else if (info.chunked) {
+                int chunkedEnd = findChunkedEnd(buf, len, info.bodyStart);
+                if (chunkedEnd < 0) {
+                    if (!closeDelimited) {
+                        return;
                     }
+                    chunkedEnd = len;
                 }
+                end = chunkedEnd;
+                complete = dechunk(buf, chunkedEnd, info.bodyStart);
             } else if (info.contentLength >= 0) {
-                long total = headResponse
-                        ? info.bodyStart
-                        : (long) info.bodyStart + info.contentLength;
-                if (total > MAX_HTTP_SIZE) {
-                    responseBuffer.clear();
-                    return;
+                end = info.bodyStart + info.contentLength;
+                if (end > MAX_HTTP_SIZE) {
+                    skipResponseBytes = Math.max(0, end - len);
+                    responseBuffer.removePrefix((int) Math.min(end, len));
+                    queueResponse(DROPPED);
+                    continue;
                 }
-                if (len < total) {
+                if (len < end) {
                     if (!closeDelimited) {
                         return;
                     }
                     end = len;
-                } else {
-                    end = (int) total;
                 }
+                complete = Arrays.copyOf(buf, (int) end);
+            } else if (closeDelimited) {
+                end = len;
+                complete = Arrays.copyOf(buf, len);
             } else {
-                if (info.statusCode == 204 || info.statusCode == 304 || info.statusCode == 101
-                        || headResponse) {
-                    end = info.bodyStart;
-                } else if (closeDelimited) {
-                    end = len;
-                } else {
-                    return; // wait for more data or stream close
-                }
+                return; // wait for more data or stream close
             }
-            if (end > 0) {
-                byte[] complete = Arrays.copyOf(buf, end);
-                responseBuffer.removePrefix(end);
-                pendingResponses.add(complete);
-                pairAvailable();
-                if (stopped) {
-                    return;
-                }
-            } else {
-                return;
-            }
-            if (closeDelimited) {
-                closeDelimited = false; // remaining data (if any) has no close delimiter
-            }
+            responseBuffer.removePrefix((int) end);
+            queueResponse(complete);
+            closeDelimited = false; // remaining data (if any) has no close delimiter
         }
     }
 
-    private static boolean isPotentialRequestStart(byte[] data, int offset, int length) {
-        for (byte[] method : REQUEST_METHOD_PREFIXES) {
-            int compare = Math.min(length, method.length);
-            boolean matches = true;
-            for (int i = 0; i < compare; i++) {
-                if (data[offset + i] != method[i]) {
-                    matches = false;
-                    break;
-                }
+    /**
+     * Removes the chunk framing. ZAP decodes only the content encoding, so the body must not keep
+     * the chunk size lines.
+     */
+    private static byte[] dechunk(byte[] buf, int len, int bodyStart) {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        int p = bodyStart;
+        while (p < len) {
+            int lineEnd = indexOf(buf, len, CRLF, p);
+            if (lineEnd < 0) {
+                break;
             }
-            if (matches) {
-                return true;
+            String sizeLine = new String(buf, p, lineEnd - p, StandardCharsets.US_ASCII);
+            int semi = sizeLine.indexOf(';');
+            long size;
+            try {
+                size = Long.parseLong(
+                        (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim(), 16);
+            } catch (NumberFormatException e) {
+                break;
+            }
+            if (size <= 0) {
+                break;
+            }
+            p = lineEnd + 2;
+            int take = (int) Math.min(size, len - p);
+            body.write(buf, p, take);
+            p += take + 2;
+        }
+        String[] lines = new String(buf, 0, bodyStart - 4, StandardCharsets.ISO_8859_1)
+                .split("\r\n");
+        StringBuilder head = new StringBuilder(lines[0]).append("\r\n");
+        for (int i = 1; i < lines.length; i++) {
+            int colon = lines[i].indexOf(':');
+            String name = colon > 0
+                    ? lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT) : "";
+            if ("content-length".equals(name)) {
+                continue;
+            }
+            if ("transfer-encoding".equals(name)) {
+                // Keep other codings. Remove only "chunked".
+                String rest = lines[i].substring(colon + 1)
+                        .replaceAll("(?i),?\\s*chunked", "").trim();
+                if (!rest.isEmpty()) {
+                    head.append("Transfer-Encoding: ").append(rest).append("\r\n");
+                }
+                continue;
+            }
+            head.append(lines[i]).append("\r\n");
+        }
+        head.append("Content-Length: ").append(body.size()).append("\r\n\r\n");
+        byte[] headBytes = head.toString().getBytes(StandardCharsets.ISO_8859_1);
+        byte[] out = Arrays.copyOf(headBytes, headBytes.length + body.size());
+        System.arraycopy(body.toByteArray(), 0, out, headBytes.length, body.size());
+        return out;
+    }
+
+    /** Accepts any method token, for example PROPFIND. The token must be upper case. */
+    private static boolean isPotentialRequestStart(byte[] data, int offset, int length) {
+        for (int i = 0; i < length && i <= MAX_METHOD_LENGTH; i++) {
+            byte c = data[offset + i];
+            if (c == ' ') {
+                return i > 0;
+            }
+            if (!((c >= 'A' && c <= 'Z') || (c == '-' && i > 0))) {
+                return false;
             }
         }
-        return false;
+        return length <= MAX_METHOD_LENGTH;
     }
 
     private static boolean isPotentialResponseStart(byte[] data, int offset, int length) {
@@ -312,7 +422,7 @@ public class HttpReassembler {
         while (!stopped && !pendingRequests.isEmpty() && !pendingResponses.isEmpty()) {
             byte[] request = pendingRequests.pollFirst();
             byte[] response = pendingResponses.pollFirst();
-            if (request != null && response != null) {
+            if (request != DROPPED && response != DROPPED) {
                 try {
                     listener.onExchange(request, response);
                 } catch (RuntimeException e) {
@@ -323,7 +433,7 @@ public class HttpReassembler {
     }
 
     private static HeaderInfo parseHeaders(byte[] buf, int len, boolean request) {
-        int headerEnd = indexOf(buf, len, "\r\n\r\n".getBytes(StandardCharsets.US_ASCII), 0);
+        int headerEnd = indexOf(buf, len, HEADER_END, 0);
         if (headerEnd < 0) {
             return null;
         }
@@ -337,7 +447,7 @@ public class HttpReassembler {
         info.bodyStart = headerEnd + 4;
         if (request) {
             String[] parts = firstLine.split(" ");
-            if (parts.length < 3 || !parts[2].startsWith("HTTP/")) {
+            if (parts.length < 3 || !parts[2].startsWith("HTTP/1.")) {
                 return null;
             }
             info.method = parts[0].toUpperCase(Locale.ROOT);
@@ -365,9 +475,12 @@ public class HttpReassembler {
             String value = line.substring(colon + 1).trim();
             if ("content-length".equals(name)) {
                 try {
-                    info.contentLength = Integer.parseInt(value);
+                    info.contentLength = Long.parseLong(value);
                 } catch (NumberFormatException e) {
-                    info.contentLength = -1;
+                    return null;
+                }
+                if (info.contentLength < 0) {
+                    return null;
                 }
             } else if ("transfer-encoding".equals(name)
                     && value.toLowerCase(Locale.ROOT).contains("chunked")) {
@@ -445,7 +558,7 @@ public class HttpReassembler {
 
     private static final class HeaderInfo {
         int bodyStart;
-        int contentLength = -1;
+        long contentLength = -1;
         boolean chunked;
         int statusCode;
         String method = "";

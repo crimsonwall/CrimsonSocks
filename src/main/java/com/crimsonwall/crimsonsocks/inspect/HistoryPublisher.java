@@ -20,7 +20,15 @@ package com.crimsonwall.crimsonsocks.inspect;
 import com.crimsonwall.crimsonsocks.socks.StreamSession;
 import java.awt.EventQueue;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.parosproxy.paros.control.Control;
@@ -43,32 +51,93 @@ public final class HistoryPublisher {
     private HistoryPublisher() {
     }
 
-    /**
-     * Publishes a complete request/response pair. Safe to call from Netty I/O threads; ZAP model and
-     * UI updates are marshalled onto the EDT when the ZAP UI is initialised.
-     */
+    private static final int MAX_QUEUED_TASKS = 256;
+    private static final long MAX_QUEUED_BYTES = 64L * 1024 * 1024;
+    private static final AtomicLong QUEUED_BYTES = new AtomicLong();
+    private static final BlockingQueue<Runnable> QUEUE =
+            new LinkedBlockingQueue<>(MAX_QUEUED_TASKS);
+
+    // One thread keeps the order and keeps database work off the UI and network threads.
+    private static final ThreadPoolExecutor WORKER = createWorker();
+
+    private static ThreadPoolExecutor createWorker() {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, QUEUE,
+                r -> {
+                    Thread t = new Thread(r, "CrimsonSocks-History");
+                    t.setDaemon(true);
+                    return t;
+                });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    /** Publishes a complete request/response pair. Safe to call from Netty I/O threads. */
     public static void publish(byte[] requestBytes, byte[] responseBytes, String hostname,
             String scheme, StreamSession session) {
-        publish(requestBytes, responseBytes, hostname, scheme, session, true);
+        publish(requestBytes, responseBytes, hostname, scheme, session, true, null);
     }
 
     /**
      * Publishes or records a complete request/response pair. When {@code publishToHistory} is
      * false the exchange is still recorded on the session (for the HTTP tab/HAR export) without
      * creating a ZAP History entry.
+     *
+     * @param done runs after the session holds the exchange; it can be {@code null}
      */
     public static void publish(byte[] requestBytes, byte[] responseBytes, String hostname,
-            String scheme, StreamSession session, boolean publishToHistory) {
+            String scheme, StreamSession session, boolean publishToHistory, Runnable done) {
         if (requestBytes == null || requestBytes.length == 0
                 || responseBytes == null || responseBytes.length == 0) {
             return;
         }
-        Runnable task = () -> persist(requestBytes, responseBytes, hostname, scheme, session,
-                publishToHistory);
-        if (View.isInitialised()) {
-            EventQueue.invokeLater(task);
-        } else {
-            task.run();
+        long size = (long) requestBytes.length + responseBytes.length;
+        if (QUEUED_BYTES.addAndGet(size) > MAX_QUEUED_BYTES) {
+            QUEUED_BYTES.addAndGet(-size);
+            LOGGER.warn("History queue is full. One HTTP exchange is not recorded.");
+            return;
+        }
+        try {
+            WORKER.execute(new Task(size, () -> {
+                persist(requestBytes, responseBytes, hostname, scheme, session,
+                        publishToHistory);
+                if (done != null) {
+                    done.run();
+                }
+            }));
+        } catch (RejectedExecutionException e) {
+            QUEUED_BYTES.addAndGet(-size);
+            LOGGER.warn("History queue is full. One HTTP exchange is not recorded.");
+        }
+    }
+
+    /** Drops the waiting exchanges, for example before the ZAP session changes. */
+    public static void discardPending() {
+        List<Runnable> pending = new ArrayList<>();
+        QUEUE.drainTo(pending);
+        for (Runnable task : pending) {
+            if (task instanceof Task) {
+                QUEUED_BYTES.addAndGet(-((Task) task).size);
+            }
+        }
+    }
+
+    /** One queued exchange with its byte count. */
+    private static final class Task implements Runnable {
+        private final long size;
+        private final Runnable work;
+
+        Task(long size, Runnable work) {
+            this.size = size;
+            this.work = work;
+        }
+
+        @Override
+        public void run() {
+            try {
+                work.run();
+            } finally {
+                QUEUED_BYTES.addAndGet(-size);
+            }
         }
     }
 
@@ -86,13 +155,14 @@ public final class HistoryPublisher {
                     HistoryReference historyRef = new HistoryReference(
                             zapSession, HistoryReference.TYPE_PROXIED, msg);
                     msg.setHistoryRef(historyRef);
-                    zapSession.getSiteTree().addPath(historyRef, msg);
-                    ExtensionHistory history = Control.getSingleton()
-                            .getExtensionLoader().getExtension(ExtensionHistory.class);
-                    if (history != null) {
-                        history.addHistory(historyRef);
-                    }
                     historyId = historyRef.getHistoryId();
+                    Runnable show = () -> show(zapSession, historyRef, msg);
+                    // Only the Sites tree and History tab update belong to the UI thread.
+                    if (View.isInitialised()) {
+                        EventQueue.invokeLater(show);
+                    } else {
+                        show.run();
+                    }
                 }
             }
             if (session != null) {
@@ -101,6 +171,19 @@ public final class HistoryPublisher {
             }
         } catch (Exception e) {
             LOGGER.debug("Failed to process HTTP exchange: {}", e.getMessage());
+        }
+    }
+
+    private static void show(Session zapSession, HistoryReference historyRef, HttpMessage msg) {
+        try {
+            zapSession.getSiteTree().addPath(historyRef, msg);
+            ExtensionHistory history = Control.getSingleton()
+                    .getExtensionLoader().getExtension(ExtensionHistory.class);
+            if (history != null) {
+                history.addHistory(historyRef);
+            }
+        } catch (RuntimeException e) {
+            LOGGER.debug("Failed to show HTTP exchange: {}", e.getMessage());
         }
     }
 
