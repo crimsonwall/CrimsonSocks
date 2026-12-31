@@ -193,4 +193,30 @@ class HttpReassemblerTest {
                 "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\nCW", 8192);
         assertEquals(0, exchanges.size());
     }
+
+    private static List<String> noticesFor(String request, String response) {
+        List<String> notices = new ArrayList<>();
+        HttpReassembler r = new HttpReassembler("crimsonwall.com", (req, resp) -> {});
+        r.setNoticeListener(notices::add);
+        feedChunks(r, true, request, 8192);
+        feedChunks(r, false, response, 8192);
+        return notices;
+    }
+
+    @Test
+    void staysQuietForOtherTextProtocols() {
+        assertEquals(List.of(), noticesFor(
+                "EHLO crimsonwall.com\r\nDATA\r\nSubject: CW-mail\r\n\r\nCW-body\r\n",
+                "220 crimsonwall.com ESMTP\r\n"));
+        assertEquals(List.of(), noticesFor("NOOP " + "A".repeat(300_000), ""));
+    }
+
+    @Test
+    void reportsALimitOrParseErrorAfterAValidStartLine() {
+        assertEquals(1, noticesFor(
+                "GET / HTTP/1.1\r\nX-CW: " + "A".repeat(300_000), "").size());
+        assertEquals(1, noticesFor(
+                "GET / HTTP/1.1\r\nContent-Length: CW\r\n\r\n", "").size());
+        assertEquals(1, noticesFor("", "HTTP/1.1 CW-bad\r\n\r\n").size());
+    }
 }

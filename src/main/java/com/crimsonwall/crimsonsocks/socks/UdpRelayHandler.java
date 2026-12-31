@@ -230,6 +230,13 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
     private void forward(ChannelHandlerContext ctx, String host, int port, byte[] payload) {
         String name = host + ":" + port;
         Destination destination = destinations.get(name);
+        // The upstream can close before the route is stored. Make a new route then.
+        if (destination != null && destination.decision != null
+                && destination.decision.upstream != null
+                && destination.decision.upstream.isClosed()) {
+            destinations.remove(name);
+            destination = null;
+        }
         boolean created = destination == null;
         if (created) {
             if (destinations.size() >= MAX_DESTINATIONS) {
@@ -291,7 +298,8 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
                 session.addNotice(route.getNotice());
             }
             return route;
-        }, executor).thenCompose(route -> {
+        // Always use the pool for the second step. The DNS lookup must not run on the event loop.
+        }, executor).thenComposeAsync(route -> {
             if (route.isDirect()) {
                 try {
                     InetAddress address = DnsResolver.resolveAll(param, host).get(0);
@@ -308,7 +316,7 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
             }
             return CompletableFuture.completedFuture(
                     new Decision(null, null, "upstream route does not support UDP"));
-        });
+        }, executor);
     }
 
     private Executor udpExecutor() {

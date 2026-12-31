@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
+import com.crimsonwall.crimsonsocks.socks.SocksServer;
 import com.crimsonwall.crimsonsocks.socks.StreamSession;
 import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
@@ -28,6 +30,8 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class PcapWriterTest {
@@ -90,5 +94,112 @@ class PcapWriterTest {
         assertTrue(packets >= 6);
         assertArrayEquals(up, upPayload.toByteArray());
         assertArrayEquals(down, downPayload.toByteArray());
+    }
+
+    private static final int CW_PORT = 51000;
+
+    private static StreamSession tcpSession(int maxCapture) throws Exception {
+        InetSocketAddress client =
+                new InetSocketAddress(InetAddress.getByName("10.0.0.5"), CW_PORT);
+        InetSocketAddress server = new InetSocketAddress(InetAddress.getByName("10.0.0.9"), 80);
+        return new StreamSession(client, server, StreamSession.Mode.INSPECT, maxCapture);
+    }
+
+    /** One TCP packet of a PCAP file. */
+    private record Segment(boolean up, long seq, int flags, int length) {}
+
+    private static List<Segment> segments(StreamSession session) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PcapWriter.write(out, java.util.Collections.singletonList(session));
+        ByteBuffer buf = ByteBuffer.wrap(out.toByteArray()).order(ByteOrder.LITTLE_ENDIAN);
+        buf.position(24); // global header
+        List<Segment> result = new ArrayList<>();
+        while (buf.remaining() >= 16) {
+            buf.position(buf.position() + 8);
+            byte[] frame = new byte[buf.getInt()];
+            buf.getInt();
+            buf.get(frame);
+            ByteBuffer tcp = ByteBuffer.wrap(frame, 34, frame.length - 34).slice();
+            boolean up = (tcp.getShort(0) & 0xFFFF) == CW_PORT;
+            result.add(new Segment(up, tcp.getInt(4) & 0xFFFFFFFFL, tcp.get(13),
+                    frame.length - 54));
+        }
+        return result;
+    }
+
+    /** Returns the sequence number of one direction relative to its SYN. */
+    private static long relative(List<Segment> all, Segment segment) {
+        long syn = all.stream().filter(s -> s.up() == segment.up() && (s.flags() & 0x02) != 0)
+                .findFirst().orElseThrow().seq();
+        return segment.seq() - syn - 1;
+    }
+
+    private static List<Segment> data(List<Segment> all, boolean up) {
+        return all.stream().filter(s -> s.up() == up && s.length() > 0).toList();
+    }
+
+    private static Segment fin(List<Segment> all, boolean up) {
+        return all.stream().filter(s -> s.up() == up && (s.flags() & 0x01) != 0)
+                .findFirst().orElseThrow();
+    }
+
+    private static void chunk(StreamSession session, boolean up, int length) {
+        session.addCaptureChunk(up, new byte[length], 0, length);
+    }
+
+    @Test
+    void showsRejectedChunksAsMissingSegments() throws Exception {
+        // The chunk store holds 65536 bytes. The second and last chunks do not fit.
+        StreamSession session = tcpSession(1024);
+        chunk(session, false, 40000);
+        chunk(session, false, 40000);
+        chunk(session, false, 100);
+        chunk(session, false, 40000);
+        List<Segment> all = segments(session);
+        List<Segment> down = data(all, false);
+        assertEquals(80000, relative(all, down.get(down.size() - 1)));
+        assertEquals(120100, relative(all, fin(all, false)));
+        assertEquals(0, relative(all, fin(all, true)));
+    }
+
+    @Test
+    void keepsSequenceNumbersContinuousWithoutLoss() throws Exception {
+        StreamSession session = tcpSession(4096);
+        chunk(session, true, 10);
+        chunk(session, false, 3000);
+        chunk(session, true, 20);
+        List<Segment> all = segments(session);
+        assertEquals(10, relative(all, data(all, true).get(1)));
+        assertEquals(30, relative(all, fin(all, true)));
+        assertEquals(3000, relative(all, fin(all, false)));
+    }
+
+    @Test
+    void exportsAStreamAfterMemoryShedding() throws Exception {
+        CrimsonSocksParam param = new CrimsonSocksParam();
+        param.setMaxTotalCaptureBytes(1024 * 1024);
+        SocksServer server = new SocksServer(param);
+        StreamSession session = tcpSession(4 * 1024 * 1024);
+        server.registerSession(session);
+        byte[] block = new byte[32 * 1024];
+        for (int i = 0; i < 64; i++) {
+            session.captureDown(block, 0, block.length);
+            session.addCaptureChunk(false, block, 0, block.length);
+        }
+        // Shedding removed the raw buffer. Only chunks stay.
+        assertEquals(0, session.getCaptureDownLength());
+        List<Segment> all = segments(session);
+        List<Segment> down = data(all, false);
+        assertTrue(!down.isEmpty());
+        assertTrue(relative(all, down.get(0)) > 0, "the lost start must leave a gap");
+        assertEquals(64L * block.length, relative(all, fin(all, false)));
+    }
+
+    @Test
+    void doesNotWriteUdpDataAsTcp() throws Exception {
+        StreamSession session = tcpSession(4096);
+        session.setUdp(true);
+        chunk(session, true, 10);
+        assertTrue(segments(session).isEmpty());
     }
 }

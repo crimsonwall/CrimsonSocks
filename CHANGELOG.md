@@ -18,6 +18,12 @@
 - Replay in Protected mode checks the scope with the target name.
 - HAR export marks a binary request body with `_encoding`, and keeps a cut text body as text.
 - TLS interception sends a TLS close_notify when the client half-closes instead of a raw TCP FIN, so HTTP/2 streams close cleanly instead of ending in a `decode_error` alert.
+- TLS interception sends the TCP FIN after the close_notify, so a peer that waits for the FIN can close the connection.
+- PCAP export works for a stream that has only capture chunks. Removed or unrecorded data shows as missing TCP segments.
+- PCAP export no longer writes UDP data as TCP packets.
+- The add-on sees when the upstream SOCKS5 proxy closes the control connection of a UDP association.
+- A UDP DNS lookup cannot run on a network thread.
+- Text protocols such as SMTP no longer show the "HTTP capture stopped" notice.
 
 ## [1.1.1] - 2026-12-30
 

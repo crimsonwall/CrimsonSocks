@@ -196,11 +196,18 @@ public class StreamSession {
         private final Instant time;
         private final boolean clientToServer;
         private final byte[] data;
+        private final long streamOffset;
 
-        CaptureChunk(Instant time, boolean clientToServer, byte[] data) {
+        CaptureChunk(Instant time, boolean clientToServer, byte[] data, long streamOffset) {
             this.time = time;
             this.clientToServer = clientToServer;
             this.data = data;
+            this.streamOffset = streamOffset;
+        }
+
+        /** Returns the count of bytes before this chunk in the same direction. */
+        public long getStreamOffset() {
+            return streamOffset;
         }
 
         public Instant getTime() {
@@ -274,6 +281,9 @@ public class StreamSession {
     private long webSocketBytes;
     private long chunkBytes;
     private long udpBytes;
+    // All bytes of each direction that the chunk store received. Lost chunks count too.
+    private long chunkStreamUp;
+    private long chunkStreamDown;
     // All bytes that this session holds. The server adds them to its total.
     private long retainedBytes;
     private boolean detached;
@@ -661,15 +671,43 @@ public class StreamSession {
         }
         long limit = Math.max(65536L, (long) maxCaptureBytes * 2L);
         synchronized (stores) {
+            // Count the bytes before the limit check. A lost chunk then leaves a visible gap.
+            long streamOffset = clientToServer ? chunkStreamUp : chunkStreamDown;
+            if (clientToServer) {
+                chunkStreamUp += length;
+            } else {
+                chunkStreamDown += length;
+            }
             if (chunkBytes + length > limit || captureChunks.size() >= 10000) {
                 return;
             }
             byte[] copy = new byte[length];
             System.arraycopy(data, offset, copy, 0, length);
-            captureChunks.add(new CaptureChunk(Instant.now(), clientToServer, copy));
+            captureChunks.add(
+                    new CaptureChunk(Instant.now(), clientToServer, copy, streamOffset));
             chunkBytes += length;
         }
         notifyCaptured(length);
+    }
+
+    /** Returns the count of all bytes of one direction, with the bytes that were lost. */
+    public long getChunkStreamLength(boolean clientToServer) {
+        synchronized (stores) {
+            return clientToServer ? chunkStreamUp : chunkStreamDown;
+        }
+    }
+
+    /**
+     * Tells if a PCAP export has data. A UDP stream needs datagrams. A TCP stream needs chunks or
+     * raw bytes, because memory shedding can remove one of the two.
+     */
+    public boolean hasPcapData() {
+        synchronized (stores) {
+            if (udp) {
+                return !udpDatagrams.isEmpty();
+            }
+            return !captureChunks.isEmpty() || captureUp.length() > 0 || captureDown.length() > 0;
+        }
     }
 
     public List<UdpDatagram> getUdpDatagrams() {

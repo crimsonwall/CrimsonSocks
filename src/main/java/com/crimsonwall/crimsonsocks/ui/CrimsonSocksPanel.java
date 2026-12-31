@@ -643,6 +643,11 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
     }
 
     private void showSettingsMenu(Component anchor) {
+        createSettingsMenu().show(anchor, 0, anchor.getHeight());
+    }
+
+    /** Builds the settings menu. A test can build it without a window. */
+    JPopupMenu createSettingsMenu() {
         JPopupMenu menu = new JPopupMenu();
         JMenuItem options = new JMenuItem(
                 Constant.messages.getString("crimsonsocks.settings.options"));
@@ -671,7 +676,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
                 Constant.messages.getString("crimsonsocks.settings.exportCa"));
         exportCa.addActionListener(e -> extension.getOptionsPanel().exportCaCert(this));
         menu.add(exportCa);
-        menu.show(anchor, 0, anchor.getHeight());
+        return menu;
     }
 
     private void openOptionsPanel(String panelName) {
@@ -1124,6 +1129,11 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         if (session == null) {
             return;
         }
+        createStreamMenu(session).show(streamTable, e.getX(), e.getY());
+    }
+
+    /** Builds the context menu of one stream. A test can build it without a window. */
+    JPopupMenu createStreamMenu(StreamSession session) {
         JPopupMenu menu = new JPopupMenu();
         JMenuItem copyTarget = new JMenuItem(Constant.messages.getString("crimsonsocks.menu.copyTarget"));
         copyTarget.addActionListener(ev -> HexDumpView.copyToClipboard(session.getTargetString()));
@@ -1188,11 +1198,10 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         menu.add(exportDown);
         JMenuItem exportPcap = new JMenuItem(
                 Constant.messages.getString("crimsonsocks.menu.exportPcap"));
-        exportPcap.setEnabled(session.getCaptureUpLength() > 0
-                || session.getCaptureDownLength() > 0);
+        exportPcap.setEnabled(session.hasPcapData());
         exportPcap.addActionListener(ev -> exportPcap(session));
         menu.add(exportPcap);
-        menu.show(streamTable, e.getX(), e.getY());
+        return menu;
     }
 
     private void addHostRule(String host, boolean inspect) {
@@ -1323,7 +1332,11 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
     // --- Export menu ---    // --- Export menu ---
 
     private void showExportMenu(Component anchor) {
-        StreamSession selected = getSelectedSession();
+        createExportMenu(getSelectedSession()).show(anchor, 0, anchor.getHeight());
+    }
+
+    /** Builds the export menu. The selected stream can be null. */
+    JPopupMenu createExportMenu(StreamSession selected) {
         boolean hasSelection = selected != null;
         JPopupMenu menu = new JPopupMenu();
         JMenuItem json = new JMenuItem(Constant.messages.getString("crimsonsocks.export.sessionsJson"));
@@ -1336,8 +1349,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
 
         JMenuItem selectedPcap = new JMenuItem(
                 Constant.messages.getString("crimsonsocks.export.selectedPcap"));
-        selectedPcap.setEnabled(hasSelection
-                && (selected.getCaptureUpLength() > 0 || selected.getCaptureDownLength() > 0));
+        selectedPcap.setEnabled(hasSelection && selected.hasPcapData());
         selectedPcap.addActionListener(e -> withSelected(this::exportPcap));
         menu.add(selectedPcap);
 
@@ -1370,7 +1382,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         JMenuItem snippet = new JMenuItem(Constant.messages.getString("crimsonsocks.export.copySnippet"));
         snippet.addActionListener(e -> copyConnectionSnippet());
         menu.add(snippet);
-        menu.show(anchor, 0, anchor.getHeight());
+        return menu;
     }
 
     private interface SessionConsumer {
@@ -1419,7 +1431,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
     }
 
     private void exportPcap(StreamSession session) {
-        if (session.getCaptureUpLength() == 0 && session.getCaptureDownLength() == 0) {
+        if (!session.hasPcapData()) {
             showInfo(Constant.messages.getString("crimsonsocks.export.noCapture"));
             return;
         }
@@ -1441,7 +1453,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         List<StreamSession> snapshot = new ArrayList<>(allSessions);
         boolean anyCapture = false;
         for (StreamSession session : snapshot) {
-            if (session.getCaptureUpLength() > 0 || session.getCaptureDownLength() > 0) {
+            if (session.hasPcapData()) {
                 anyCapture = true;
                 break;
             }

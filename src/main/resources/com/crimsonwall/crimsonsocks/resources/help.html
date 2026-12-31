@@ -36,7 +36,7 @@ pre { background: #f4f4f4; padding: 8px; border: 1px solid #ddd; }
 <li>ZAP 2.17.0 or later and the <code>network</code> add-on (for TLS interception / ZAP CA).</li>
 <li>SOCKS5 <code>BIND</code> is rejected with <code>COMMAND_UNSUPPORTED</code>. UDP ASSOCIATE is relayed without capture/content inspection and fragmented UDP datagrams (FRAG != 0) are dropped.</li>
 <li>HTTP/2 over TLS is reassembled when both client and upstream negotiate <code>h2</code>; protocol mismatches close with an error. Cleartext h2c prior-knowledge is not decoded. WebSocket over HTTP/2 extended CONNECT and permessage-deflate decompression are not decoded.</li>
-<li>PCAP export reconstructs synthetic TCP packets from captured payloads (decrypted application data for TLS-intercepted streams), not original wire packets.</li>
+<li>PCAP export reconstructs synthetic TCP packets from captured payloads (decrypted application data for TLS-intercepted streams), not original wire packets. Data that is no longer in memory shows as missing TCP segments.</li>
 <li>UDP traffic is not captured or TLS-intercepted; it is relayed as pass-through.</li>
 <li>Target hostnames are resolved asynchronously off the Netty event loop. Upstream proxy chaining sends the hostname to the upstream proxy when possible.</li>
 <li>Proxy passwords are obfuscated (not encrypted) in ZAP's configuration and are never logged. TLS upstream trust uses trust-all, matching ZAP's default proxy behaviour; there is no upstream client-certificate option yet.</li>

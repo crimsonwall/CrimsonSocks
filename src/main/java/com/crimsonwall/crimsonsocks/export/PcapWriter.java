@@ -84,7 +84,8 @@ public final class PcapWriter {
     }
 
     private static void writeSession(OutputStream out, StreamSession session) throws IOException {
-        if (session.isUdp() && !session.getUdpDatagrams().isEmpty()) {
+        // Do not write UDP data as TCP packets. A UDP stream uses only its datagrams.
+        if (session.isUdp()) {
             writeUdpSession(out, session);
             return;
         }
@@ -155,6 +156,11 @@ public final class PcapWriter {
                     serverSeq, clientSeq, 0x18, payload, useIpv6));
             serverSeq = (serverSeq + len) & 0xffffffffL;
         }
+        // Move each FIN past bytes that are not in the file. Wireshark then shows the loss.
+        clientSeq = (clientSeq + Math.max(0, session.getChunkStreamLength(true) - up.length))
+                & 0xffffffffL;
+        serverSeq = (serverSeq + Math.max(0, session.getChunkStreamLength(false) - down.length))
+                & 0xffffffffL;
         // FIN exchange
         timestamp += 1000;
         writePacket(out, timestamp, buildFrame(clientIp, serverIp, clientPort, serverPort,
@@ -203,9 +209,18 @@ public final class PcapWriter {
         writePacket(out, baseMicros + 2000, buildFrame(clientIp, serverIp, clientPort, serverPort,
                 clientSeq, serverSeq, 0x10, new byte[0], useIpv6));
         long lastTimestamp = baseMicros + 2000;
+        // The sequence numbers of the first data byte of each direction.
+        long clientBase = clientSeq;
+        long serverBase = serverSeq;
         for (StreamSession.CaptureChunk chunk : session.getCaptureChunks()) {
             long ts = Math.max(lastTimestamp + 1, epochMicros(chunk.getTime()));
             byte[] data = chunk.getData();
+            // Use the stream offset. Removed chunks then show as lost segments.
+            if (chunk.isClientToServer()) {
+                clientSeq = (clientBase + chunk.getStreamOffset()) & 0xffffffffL;
+            } else {
+                serverSeq = (serverBase + chunk.getStreamOffset()) & 0xffffffffL;
+            }
             for (int offset = 0; offset < data.length; offset += MSS) {
                 int len = Math.min(MSS, data.length - offset);
                 byte[] payload = new byte[len];
@@ -223,6 +238,9 @@ public final class PcapWriter {
                 ts++;
             }
         }
+        // Include bytes that were lost after the last chunk.
+        clientSeq = (clientBase + session.getChunkStreamLength(true)) & 0xffffffffL;
+        serverSeq = (serverBase + session.getChunkStreamLength(false)) & 0xffffffffL;
         writePacket(out, lastTimestamp + 1000, buildFrame(clientIp, serverIp, clientPort,
                 serverPort, clientSeq, serverSeq, 0x11, new byte[0], useIpv6));
         clientSeq = (clientSeq + 1) & 0xffffffffL;

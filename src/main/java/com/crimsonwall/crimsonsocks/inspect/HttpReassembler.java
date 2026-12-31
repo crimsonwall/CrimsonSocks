@@ -215,7 +215,10 @@ public class HttpReassembler {
     /** Stops reassembly for this connection. A wrong pair is worse than no pair. */
     private void abandon() {
         LOGGER.debug("HTTP reassembly stopped for {}", hostname);
-        notice("HTTP capture stopped: the data did not parse or a limit was reached.");
+        // Other text protocols can look like a request start. Tell the user only about HTTP.
+        if (sawMessage || hasHttpStartLine()) {
+            notice("HTTP capture stopped: the data did not parse or a limit was reached.");
+        }
         stopped = true;
         requestSkipper = null;
         responseSkipper = null;
@@ -223,6 +226,21 @@ public class HttpReassembler {
         responseBuffer.clear();
         pendingRequests.clear();
         pendingResponses.clear();
+    }
+
+    /** Tells if a buffer starts with an HTTP request line or an HTTP status line. */
+    private boolean hasHttpStartLine() {
+        if (responseBuffer.length() >= HTTP_PREFIX.length
+                && isPotentialResponseStart(responseBuffer.array(), 0, HTTP_PREFIX.length)) {
+            return true;
+        }
+        byte[] data = requestBuffer.array();
+        int lineEnd = indexOf(data, requestBuffer.length(), CRLF, 0);
+        if (lineEnd < 0) {
+            return false;
+        }
+        String[] parts = new String(data, 0, lineEnd, StandardCharsets.ISO_8859_1).split(" ");
+        return parts.length >= 3 && parts[2].startsWith("HTTP/1.");
     }
 
     /** Called when the stream closes: flushes close-delimited responses. */

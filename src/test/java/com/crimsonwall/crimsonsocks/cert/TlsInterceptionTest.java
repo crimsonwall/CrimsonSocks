@@ -35,6 +35,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -155,6 +157,46 @@ class TlsInterceptionTest {
                 StreamSession session = awaitExchange();
                 assertTrue(session.getHttpExchanges().get(0).getResponseText()
                         .endsWith("CW-h1-body"));
+            }
+        }
+    }
+
+    @Test
+    void sendsCloseNotifyAndThenFinForAClientHalfClose() throws Exception {
+        CompletableFuture<Integer> afterNotify = new CompletableFuture<>();
+        KeyManagerFactory keys =
+                KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(FakeExtensionNetwork.keyStore("localhost"), CertificateUtils.getPassphrase());
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(keys.getKeyManagers(), null, null);
+        try (ServerSocket listener = new ServerSocket(0)) {
+            daemon(() -> {
+                try (Socket raw = listener.accept()) {
+                    SSLSocket tls = (SSLSocket) context.getSocketFactory()
+                            .createSocket(raw, null, false);
+                    tls.setUseClientMode(false);
+                    tls.startHandshake();
+                    // The close_notify ends the TLS data. The TCP FIN must follow it.
+                    while (tls.getInputStream().read() >= 0) {
+                        // Discard the request.
+                    }
+                    raw.setSoTimeout(5_000);
+                    int next = raw.getInputStream().read();
+                    // The other direction must still work after the half-close.
+                    tls.getOutputStream().write("CW-late".getBytes(StandardCharsets.US_ASCII));
+                    tls.getOutputStream().flush();
+                    afterNotify.complete(next);
+                } catch (Exception e) {
+                    afterNotify.completeExceptionally(e);
+                }
+            });
+            try (SSLSocket client = connect(listener.getLocalPort(), "http/1.1")) {
+                client.getOutputStream().write("CW-ping".getBytes(StandardCharsets.US_ASCII));
+                client.getOutputStream().flush();
+                client.shutdownOutput();
+                assertEquals(-1, afterNotify.get(10, TimeUnit.SECONDS));
+                assertEquals("CW-late", new String(
+                        client.getInputStream().readNBytes(7), StandardCharsets.US_ASCII));
             }
         }
     }

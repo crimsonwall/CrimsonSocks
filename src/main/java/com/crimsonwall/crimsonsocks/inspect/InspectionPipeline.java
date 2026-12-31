@@ -274,8 +274,10 @@ public class InspectionPipeline {
                     }
                 }
                 if (ssl != null) {
-                    // Send a TLS close_notify instead of a raw TCP FIN when interception is active.
-                    ssl.closeOutbound();
+                    // Send a TLS close_notify first. Then send the TCP FIN.
+                    // A peer can wait for the FIN before it closes.
+                    ssl.closeOutbound()
+                            .addListener(f -> ((SocketChannel) peer).shutdownOutput());
                 } else {
                     ((SocketChannel) peer).shutdownOutput();
                 }

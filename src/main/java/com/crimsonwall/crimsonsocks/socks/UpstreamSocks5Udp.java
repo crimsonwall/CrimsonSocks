@@ -29,6 +29,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -51,7 +52,8 @@ public final class UpstreamSocks5Udp {
     private final InetSocketAddress relayAddress;
     private final Listener listener;
     private final Thread receiverThread;
-    private volatile boolean closed;
+    private final Thread controlThread;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public UpstreamSocks5Udp(String proxyHost, int proxyPort, String username, String password,
             int timeoutMs, Listener listener) throws IOException {
@@ -127,6 +129,11 @@ public final class UpstreamSocks5Udp {
             this.receiverThread = new Thread(this::receiveLoop, "CrimsonSocks-UpstreamUDP");
             this.receiverThread.setDaemon(true);
             this.receiverThread.start();
+            // The association can be idle for a long time. The read must not time out.
+            controlSocket.setSoTimeout(0);
+            this.controlThread = new Thread(this::watchControl, "CrimsonSocks-UpstreamUDPControl");
+            this.controlThread.setDaemon(true);
+            this.controlThread.start();
         } catch (IOException | RuntimeException e) {
             try {
                 controlSocket.close();
@@ -143,7 +150,7 @@ public final class UpstreamSocks5Udp {
 
     public synchronized void send(String targetHost, int targetPort, byte[] payload)
             throws IOException {
-        if (closed) {
+        if (closed.get()) {
             throw new IOException("Upstream UDP association closed");
         }
         byte[] hostBytes = targetHost.getBytes(StandardCharsets.US_ASCII);
@@ -165,7 +172,7 @@ public final class UpstreamSocks5Udp {
     private void receiveLoop() {
         byte[] buffer = new byte[65535];
         try {
-            while (!closed) {
+            while (!closed.get()) {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                 udpSocket.receive(packet);
                 // Only the relay of the upstream proxy can send replies.
@@ -177,14 +184,32 @@ public final class UpstreamSocks5Udp {
                 parseAndDeliver(data);
             }
         } catch (SocketException e) {
-            if (!closed) {
-                closeWithReason("Upstream UDP socket error: " + e.getMessage());
+            closeWithReason("Upstream UDP socket error: " + e.getMessage());
+        } catch (IOException e) {
+            closeWithReason("Upstream UDP receive error: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Reads the TCP control connection. The association ends when this connection ends (RFC 1928).
+     */
+    private void watchControl() {
+        String reason = "Upstream proxy closed the UDP association";
+        try {
+            InputStream in = controlSocket.getInputStream();
+            byte[] ignored = new byte[256];
+            while (in.read(ignored) >= 0) {
+                // The proxy must not send data here. Discard it.
             }
         } catch (IOException e) {
-            if (!closed) {
-                closeWithReason("Upstream UDP receive error: " + e.getMessage());
-            }
+            reason = "Upstream UDP control connection error: " + e.getMessage();
         }
+        closeWithReason(reason);
+    }
+
+    /** Tells if the association is closed. A closed association cannot send. */
+    public boolean isClosed() {
+        return closed.get();
     }
 
     private void parseAndDeliver(byte[] data) {
@@ -243,10 +268,14 @@ public final class UpstreamSocks5Udp {
     }
 
     public void close() {
-        if (closed) {
-            return;
+        closeSockets();
+    }
+
+    /** Closes both sockets. Returns true only for the call that did the close. */
+    private boolean closeSockets() {
+        if (!closed.compareAndSet(false, true)) {
+            return false;
         }
-        closed = true;
         try {
             udpSocket.close();
         } catch (RuntimeException ignored) {
@@ -258,10 +287,14 @@ public final class UpstreamSocks5Udp {
             // ignore
         }
         receiverThread.interrupt();
+        return true;
     }
 
+    /** Closes after a failure and tells the listener one time. A local close tells nothing. */
     private void closeWithReason(String reason) {
-        close();
+        if (!closeSockets()) {
+            return;
+        }
         Listener l = listener;
         if (l != null) {
             l.onClosed(reason);
