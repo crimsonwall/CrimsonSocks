@@ -116,6 +116,7 @@ public class InspectionPipeline {
             this.host = session.getTarget() != null
                     ? session.getTarget().getHostString() : "unknown";
             this.http1Reassembler = new HttpReassembler(host, this::onHttp1Exchange);
+            this.http1Reassembler.setNoticeListener(session::addNotice);
         }
 
         /** A rule overrides the global TLS interception setting. */

@@ -23,6 +23,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.Locale;
+import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -58,6 +59,10 @@ public class HttpReassembler {
     private final Deque<byte[]> pendingResponses = new ArrayDeque<>();
     private long skipRequestBytes;
     private long skipResponseBytes;
+    // Set while a chunked body that is too large passes.
+    private ChunkSkipper requestSkipper;
+    private ChunkSkipper responseSkipper;
+    private volatile Consumer<String> noticeListener;
     private boolean sawMessage;
     private volatile String scheme = "http";
     private volatile boolean closed;
@@ -82,66 +87,138 @@ public class HttpReassembler {
         return scheme;
     }
 
+    /** Gets messages about lost capture, for the session details. */
+    public void setNoticeListener(Consumer<String> noticeListener) {
+        this.noticeListener = noticeListener;
+    }
+
     public synchronized void feedRequestBytes(byte[] data, int offset, int length) {
-        if (closed || stopped || length <= 0) {
-            return;
-        }
-        int skip = (int) Math.min(skipRequestBytes, length);
-        skipRequestBytes -= skip;
-        offset += skip;
-        length -= skip;
-        if (requestBuffer.length() == 0) {
-            // Some clients send an extra line end after a body.
-            while (length > 0 && (data[offset] == '\r' || data[offset] == '\n')) {
-                offset++;
-                length--;
-            }
-            if (length > 0 && !isPotentialRequestStart(data, offset, length)) {
+        while (!closed && !stopped && length > 0) {
+            int used;
+            if (requestSkipper != null) {
+                used = requestSkipper.consume(data, offset, length);
+                if (requestSkipper.failed) {
+                    abandon();
+                } else if (requestSkipper.done) {
+                    requestSkipper = null;
+                }
+            } else if (skipRequestBytes > 0) {
+                used = (int) Math.min(skipRequestBytes, length);
+                skipRequestBytes -= used;
+            } else if (requestBuffer.length() == 0
+                    && (data[offset] == '\r' || data[offset] == '\n')) {
+                used = 1; // Some clients send an extra line end after a body.
+            } else if (requestBuffer.length() == 0
+                    && !isPotentialRequestStart(data, offset, length)) {
                 // After an HTTP message, unknown bytes break the pairing. Stop then.
                 if (sawMessage) {
                     abandon();
                 }
                 return;
+            } else {
+                used = Math.min(length, MAX_HTTP_SIZE - requestBuffer.length());
+                if (used == 0) {
+                    skipOversize(true);
+                } else if (requestBuffer.appendBounded(data, offset, used, MAX_HTTP_SIZE)) {
+                    tryParseRequests();
+                } else {
+                    abandon();
+                }
             }
+            offset += used;
+            length -= used;
         }
-        if (length <= 0) {
-            return;
-        }
-        if (!requestBuffer.appendBounded(data, offset, length, MAX_HTTP_SIZE)) {
-            abandon();
-            return;
-        }
-        tryParseRequests();
     }
 
     public synchronized void feedResponseBytes(byte[] data, int offset, int length) {
-        if (closed || stopped || length <= 0) {
-            return;
-        }
-        int skip = (int) Math.min(skipResponseBytes, length);
-        skipResponseBytes -= skip;
-        offset += skip;
-        length -= skip;
-        if (length <= 0) {
-            return;
-        }
-        if (responseBuffer.length() == 0 && !isPotentialResponseStart(data, offset, length)) {
-            if (sawMessage) {
-                abandon();
+        while (!closed && !stopped && length > 0) {
+            int used;
+            if (responseSkipper != null) {
+                used = responseSkipper.consume(data, offset, length);
+                if (responseSkipper.failed) {
+                    abandon();
+                } else if (responseSkipper.done) {
+                    responseSkipper = null;
+                }
+            } else if (skipResponseBytes > 0) {
+                used = (int) Math.min(skipResponseBytes, length);
+                skipResponseBytes -= used;
+            } else if (responseBuffer.length() == 0
+                    && !isPotentialResponseStart(data, offset, length)) {
+                if (sawMessage) {
+                    abandon();
+                }
+                return; // not an HTTP response stream
+            } else {
+                used = Math.min(length, MAX_HTTP_SIZE - responseBuffer.length());
+                if (used == 0) {
+                    skipOversize(false);
+                } else if (responseBuffer.appendBounded(data, offset, used, MAX_HTTP_SIZE)) {
+                    tryParseResponses(false);
+                } else {
+                    abandon();
+                }
             }
-            return; // not an HTTP response stream
+            offset += used;
+            length -= used;
         }
-        if (!responseBuffer.appendBounded(data, offset, length, MAX_HTTP_SIZE)) {
+    }
+
+    /**
+     * Handles a chunked or close-delimited message that is too large to keep. A placeholder holds
+     * its place. The bytes are skipped as they arrive, so later messages are still captured.
+     */
+    private void skipOversize(boolean request) {
+        MutableBuffer buffer = request ? requestBuffer : responseBuffer;
+        HeaderInfo info = parseHeaders(buffer.array(), buffer.length(), request);
+        if (info != null && info.chunked) {
+            ChunkSkipper skipper = new ChunkSkipper();
+            int used = skipper.consume(
+                    buffer.array(), info.bodyStart, buffer.length() - info.bodyStart);
+            if (skipper.failed) {
+                abandon();
+                return;
+            }
+            buffer.removePrefix(info.bodyStart + used);
+            if (request) {
+                requestSkipper = skipper.done ? null : skipper;
+            } else {
+                responseSkipper = skipper.done ? null : skipper;
+            }
+        } else if (info != null && !request && info.contentLength < 0) {
+            // The response ends when the server closes the connection.
+            buffer.clear();
+            skipResponseBytes = Long.MAX_VALUE;
+        } else {
             abandon();
             return;
         }
-        tryParseResponses(false);
+        noteDropped();
+        if (request) {
+            queueRequest(DROPPED);
+        } else {
+            queueResponse(DROPPED);
+        }
+    }
+
+    private void noteDropped() {
+        notice("An HTTP message over 10 MiB was not recorded.");
+    }
+
+    private void notice(String text) {
+        Consumer<String> target = noticeListener;
+        if (target != null) {
+            target.accept(text);
+        }
     }
 
     /** Stops reassembly for this connection. A wrong pair is worse than no pair. */
     private void abandon() {
         LOGGER.debug("HTTP reassembly stopped for {}", hostname);
+        notice("HTTP capture stopped: the data did not parse or a limit was reached.");
         stopped = true;
+        requestSkipper = null;
+        responseSkipper = null;
         requestBuffer.clear();
         responseBuffer.clear();
         pendingRequests.clear();
@@ -165,6 +242,8 @@ public class HttpReassembler {
         pendingResponses.clear();
         skipRequestBytes = 0;
         skipResponseBytes = 0;
+        requestSkipper = null;
+        responseSkipper = null;
         sawMessage = false;
         stopped = false;
     }
@@ -217,14 +296,17 @@ public class HttpReassembler {
                 end = chunkedEnd;
                 complete = dechunk(buf, chunkedEnd, info.bodyStart);
             } else {
-                end = info.bodyStart + Math.max(0, info.contentLength);
-                if (end > MAX_HTTP_SIZE) {
+                // Compare before the add. A very large length overflows.
+                if (info.contentLength > MAX_HTTP_SIZE - info.bodyStart) {
                     // Skip the body. The placeholder keeps the order of the pairs.
-                    skipRequestBytes = Math.max(0, end - len);
-                    requestBuffer.removePrefix((int) Math.min(end, len));
+                    skipRequestBytes =
+                            Math.max(0, info.contentLength - (len - info.bodyStart));
+                    requestBuffer.removePrefix(len);
+                    noteDropped();
                     queueRequest(DROPPED);
                     continue;
                 }
+                end = info.bodyStart + Math.max(0, info.contentLength);
                 if (len < end) {
                     return;
                 }
@@ -303,13 +385,15 @@ public class HttpReassembler {
                 end = chunkedEnd;
                 complete = dechunk(buf, chunkedEnd, info.bodyStart);
             } else if (info.contentLength >= 0) {
-                end = info.bodyStart + info.contentLength;
-                if (end > MAX_HTTP_SIZE) {
-                    skipResponseBytes = Math.max(0, end - len);
-                    responseBuffer.removePrefix((int) Math.min(end, len));
+                if (info.contentLength > MAX_HTTP_SIZE - info.bodyStart) {
+                    skipResponseBytes =
+                            Math.max(0, info.contentLength - (len - info.bodyStart));
+                    responseBuffer.removePrefix(len);
+                    noteDropped();
                     queueResponse(DROPPED);
                     continue;
                 }
+                end = info.bodyStart + info.contentLength;
                 if (len < end) {
                     if (!closeDelimited) {
                         return;
@@ -554,6 +638,60 @@ public class HttpReassembler {
             return i;
         }
         return -1;
+    }
+
+    /** Reads past a chunked body without storing it. */
+    private static final class ChunkSkipper {
+        private static final int MAX_LINE = 8192;
+        private final StringBuilder line = new StringBuilder();
+        private long remaining; // chunk bytes and their line end
+        private boolean trailer;
+        boolean done;
+        boolean failed;
+
+        /** Returns the number of bytes that belong to the body. */
+        int consume(byte[] data, int offset, int length) {
+            int used = 0;
+            while (used < length && !done && !failed) {
+                if (remaining > 0) {
+                    int step = (int) Math.min(remaining, length - used);
+                    remaining -= step;
+                    used += step;
+                    continue;
+                }
+                char c = (char) (data[offset + used++] & 0xFF);
+                if (c != '\n') {
+                    line.append(c);
+                    failed = line.length() > MAX_LINE;
+                    continue;
+                }
+                String text = line.toString().trim();
+                line.setLength(0);
+                if (trailer) {
+                    done = text.isEmpty();
+                } else {
+                    readSize(text);
+                }
+            }
+            return used;
+        }
+
+        private void readSize(String text) {
+            int semi = text.indexOf(';');
+            try {
+                long size = Long.parseLong(
+                        (semi >= 0 ? text.substring(0, semi) : text).trim(), 16);
+                if (size == 0) {
+                    trailer = true;
+                } else if (size > 0 && size < Long.MAX_VALUE - 2) {
+                    remaining = size + 2;
+                } else {
+                    failed = true;
+                }
+            } catch (NumberFormatException e) {
+                failed = true;
+            }
+        }
     }
 
     private static final class HeaderInfo {

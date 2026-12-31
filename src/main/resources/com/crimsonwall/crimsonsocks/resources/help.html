@@ -80,9 +80,11 @@ pre { background: #f4f4f4; padding: 8px; border: 1px solid #ddd; }
 <ul>
 <li><strong>Connect via</strong> &mdash; Direct, Upstream HTTP CONNECT proxy, or Upstream SOCKS5 proxy.</li>
 <li><strong>Proxy host/port/username/password</strong> &mdash; used when chaining. HTTP uses <code>Proxy-Authorization: Basic</code>; SOCKS5 uses RFC 1929 username/password when selected by the upstream.</li>
+<li><strong>Credential hosts (PAC/system)</strong> &mdash; comma separated <code>host</code> or <code>host:port</code> entries. PAC and system discovery send the proxy credentials only to these proxies and to the configured proxy host and port. The stream details show a notice when the credentials are held back.</li>
 <li><strong>Test upstream connectivity</strong> &mdash; tests the currently entered route (Direct, HTTP CONNECT or SOCKS5), credentials and a configurable target host/port in the background and shows success/failure with elapsed time before saving.</li>
 </ul>
 
+<p>When the total capture limit is full, the add-on removes old data from the streams that hold the most. An HTTP/1.x message body over 10 MiB is not recorded, and later messages are still captured. A running non-loopback server that loses authentication stops.</p>
 <h3>TLS policy and client certificates</h3>
 <ul>
 <li><strong>Upstream trust</strong> &mdash; trust all (ZAP default), system trust store, or custom CA bundle. Client certificate/key (PEM or PKCS12) enable mTLS to targets/HTTPS proxies. SNI override, ALPN mode (Auto/HTTP2/HTTP1.1) and min/max TLS versions are configurable.</li>

@@ -56,6 +56,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -75,6 +76,9 @@ public final class UpstreamConnector {
 
         /** Gives the selected route, before the connection starts. */
         default void onRoute(String description) {}
+
+        /** Gives a message about the route for the user. */
+        default void onNotice(String notice) {}
     }
 
     private UpstreamConnector() {
@@ -92,19 +96,38 @@ public final class UpstreamConnector {
                     Socks5CommandStatus.ADDRESS_UNSUPPORTED);
             return;
         }
-        // PAC and system proxy lookup can block, so do not run them on the event loop.
-        CompletableFuture
-                .supplyAsync(() -> EgressRoute.fromConfig(param, ruleRoute, targetHost, targetPort),
-                        server.getResolverExecutor())
-                .whenComplete((route, error) -> clientChannel.eventLoop().execute(() -> {
-                    if (error != null) {
-                        callback.onFailure(unwrap(error), Socks5CommandStatus.FAILURE);
-                        return;
-                    }
-                    callback.onRoute(route.getDescription());
-                    connectRoute(clientChannel, server, param, targetHost, targetPort, route,
-                            callback);
-                }));
+        BiConsumer<EgressRoute, Throwable> connectOnLoop = (route, error) -> {
+            if (error != null) {
+                callback.onFailure(unwrap(error), Socks5CommandStatus.FAILURE);
+                return;
+            }
+            callback.onRoute(route.getDescription());
+            if (route.getNotice() != null) {
+                callback.onNotice(route.getNotice());
+            }
+            connectRoute(clientChannel, server, param, targetHost, targetPort, route, callback);
+        };
+        if (EgressRoute.needsDiscovery(param, ruleRoute)) {
+            // PAC and system proxy lookup can block, so do not run them on the event loop.
+            CompletableFuture
+                    .supplyAsync(
+                            () -> EgressRoute.fromConfig(param, ruleRoute, targetHost, targetPort),
+                            server.getResolverExecutor())
+                    .whenComplete((route, error) -> clientChannel.eventLoop()
+                            .execute(() -> connectOnLoop.accept(route, error)));
+            return;
+        }
+        // Manual and rule routes do not block. They must not wait for the lookup threads.
+        clientChannel.eventLoop().execute(() -> {
+            EgressRoute route;
+            try {
+                route = EgressRoute.fromConfig(param, ruleRoute, targetHost, targetPort);
+            } catch (RuntimeException e) {
+                connectOnLoop.accept(null, e);
+                return;
+            }
+            connectOnLoop.accept(route, null);
+        });
     }
 
     private static void connectRoute(Channel clientChannel, SocksServer server,

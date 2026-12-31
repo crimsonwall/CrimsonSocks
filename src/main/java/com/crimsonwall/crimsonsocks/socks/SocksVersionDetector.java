@@ -50,6 +50,14 @@ public class SocksVersionDetector extends ChannelInboundHandlerAdapter {
             buf.release();
             return;
         }
+        // The settings can change while the server runs. Never serve an open proxy.
+        io.netty.channel.Channel listener = ctx.channel().parent();
+        if (listener != null && listener.localAddress() instanceof java.net.InetSocketAddress
+                && server.isOpenProxy((java.net.InetSocketAddress) listener.localAddress())) {
+            buf.release();
+            ctx.close();
+            return;
+        }
         int version = buf.getUnsignedByte(buf.readerIndex());
         ChannelPipeline pipeline = ctx.pipeline();
         if (version == 4) {

@@ -137,4 +137,60 @@ class HttpReassemblerTest {
         assertEquals("GET / HTTP/1.1 <= HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"
                 + "Content-Length: 5\r\n\r\nabcde", exchanges.get(0));
     }
+
+    private static final String GET = "GET /crimson HTTP/1.1\r\nHost: crimsonwall.com\r\n\r\n";
+    private static final String OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+
+    /** A chunked body of 11 MiB, in chunks of 1 MiB. */
+    private static String largeChunkedBody() {
+        String chunk = "100000\r\n" + "A".repeat(0x100000) + "\r\n";
+        return chunk.repeat(11) + "0\r\n\r\n";
+    }
+
+    @Test
+    void keepsCapturingAfterAnOversizedChunkedBody() {
+        List<String> exchanges = new ArrayList<>();
+        List<String> notices = new ArrayList<>();
+        HttpReassembler r = new HttpReassembler("crimsonwall.com",
+                (req, resp) -> exchanges.add("ok"));
+        r.setNoticeListener(notices::add);
+        // A large download, then a large upload, then normal messages.
+        feedChunks(r, true, GET, 8192);
+        feedChunks(r, false, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + largeChunkedBody(), 8192);
+        feedChunks(r, true, "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + largeChunkedBody(), 8192);
+        feedChunks(r, false, OK, 8192);
+        for (int i = 0; i < 3; i++) {
+            feedChunks(r, true, GET, 8192);
+            feedChunks(r, false, OK, 8192);
+        }
+        assertEquals(3, exchanges.size());
+        assertEquals(false, notices.isEmpty());
+    }
+
+    @Test
+    void reportsAnOversizedCloseDelimitedResponse() {
+        List<String> exchanges = new ArrayList<>();
+        List<String> notices = new ArrayList<>();
+        HttpReassembler r = new HttpReassembler("crimsonwall.com",
+                (req, resp) -> exchanges.add("ok"));
+        r.setNoticeListener(notices::add);
+        feedChunks(r, true, GET, 8192);
+        feedChunks(r, false, "HTTP/1.1 200 OK\r\n\r\n" + "A".repeat(11 * 1024 * 1024), 8192);
+        r.onStreamClosed();
+        assertEquals(0, exchanges.size());
+        assertEquals(true, notices.get(0).contains("10 MiB"));
+    }
+
+    @Test
+    void skipsABodyWithAVeryLargeContentLength() {
+        List<String> exchanges = new ArrayList<>();
+        HttpReassembler r = new HttpReassembler("crimsonwall.com",
+                (req, resp) -> exchanges.add("ok"));
+        feedChunks(r, true, GET, 8192);
+        feedChunks(r, false,
+                "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\nCW", 8192);
+        assertEquals(0, exchanges.size());
+    }
 }

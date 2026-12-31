@@ -123,12 +123,31 @@ public final class ProbeService {
         }
     }
 
+    /** True if the value is a literal IP address and not a host name. */
+    public static boolean isIpAddress(String host) {
+        return host != null
+                && (host.indexOf(':') >= 0 || host.matches("\\d{1,3}(\\.\\d{1,3}){3}"));
+    }
+
+    /** Sends a stored request again. The mode check uses the SNI name, or else the host. */
     public static ReplayResult replay(CrimsonSocksParam param, String ruleRoute, String host,
             int port, boolean tls, String sniHost, byte[] request, int timeoutMs) {
+        String scopeName = sniHost != null && !sniHost.isEmpty() ? sniHost : host;
+        return replay(param, ruleRoute, scopeName, host, port, tls, sniHost, request, timeoutMs);
+    }
+
+    /**
+     * Sends a stored request again.
+     *
+     * @param scopeName the name that the ZAP mode check uses
+     * @param host the address to connect to
+     */
+    public static ReplayResult replay(CrimsonSocksParam param, String ruleRoute, String scopeName,
+            String host, int port, boolean tls, String sniHost, byte[] request, int timeoutMs) {
         long start = System.nanoTime();
         Socket socket = null;
         try {
-            TargetPolicy.check(tls, sniHost != null && !sniHost.isEmpty() ? sniHost : host, port);
+            TargetPolicy.check(tls, scopeName, port);
             EgressRoute route = EgressRoute.fromConfig(param, ruleRoute, host, port);
             socket = EgressClient.connect(param, route, host, port, timeoutMs);
             if (tls) {

@@ -56,4 +56,35 @@ class EgressRouteTest {
         assertEquals(EgressRoute.HopType.HTTPS, route.getHops().get(0).getType());
         assertEquals("secure-proxy", route.getHops().get(0).getHost());
     }
+
+    @Test
+    void pacProxyGetsCredentialsOnlyWhenTheUserAllowsIt() throws Exception {
+        java.nio.file.Path pac = java.nio.file.Files.createTempFile("crimson-", ".pac");
+        java.nio.file.Files.writeString(pac, "function FindProxyForURL(url, host) {"
+                + " return \"PROXY proxy.crimsonwall.com:3128\"; }");
+        try {
+            CrimsonSocksParam p = new CrimsonSocksParam();
+            p.setProxyDiscoveryMode("PAC");
+            p.setPacUrl(pac.toString());
+            p.setUpstreamUsername("crimson-user");
+            p.setUpstreamPassword("CW-password");
+            p.setUpstreamAuthMode("NTLM");
+
+            EgressRoute held = EgressRoute.fromConfig(p, "", "crimsonwall.com", 443);
+            assertEquals("", held.getHops().get(0).getPassword());
+            assertTrue(held.getNotice().contains("not sent"));
+
+            p.setUpstreamAuthHosts("other.crimsonwall.com, proxy.crimsonwall.com:9999");
+            assertEquals("", EgressRoute.fromConfig(p, "", "crimsonwall.com", 443)
+                    .getHops().get(0).getPassword());
+
+            p.setUpstreamAuthHosts("Proxy.CrimsonWall.com:3128");
+            EgressRoute allowed = EgressRoute.fromConfig(p, "", "crimsonwall.com", 443);
+            assertEquals("CW-password", allowed.getHops().get(0).getPassword());
+            assertEquals("NTLM", allowed.getHops().get(0).getAuthMode());
+            assertEquals(null, allowed.getNotice());
+        } finally {
+            java.nio.file.Files.delete(pac);
+        }
+    }
 }

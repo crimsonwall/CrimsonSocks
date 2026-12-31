@@ -1277,7 +1277,11 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         int port = target.getPort();
         boolean tls = session.getTlsProtocol() != null || session.getTlsSni() != null
                 || session.getMode() == StreamSession.Mode.INSPECT_TLS;
-        String sni = session.getTlsSni() != null ? session.getTlsSni() : host;
+        // The scope lists names. The resolved address can have no name.
+        InetSocketAddress named = session.getTarget() != null ? session.getTarget() : target;
+        String targetName = named.getHostString();
+        String sni = session.getTlsSni() != null ? session.getTlsSni() : targetName;
+        String scopeName = ProbeService.isIpAddress(targetName) ? sni : targetName;
         byte[] request = exchange.getRequest();
         CrimsonSocksParam param = extension.getParam();
         String ruleRoute = session.getRuleRoute();
@@ -1285,7 +1289,8 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         new SwingWorker<ProbeService.ReplayResult, Void>() {
             @Override
             protected ProbeService.ReplayResult doInBackground() {
-                return ProbeService.replay(param, ruleRoute, host, port, tls, sni, request, timeout);
+                return ProbeService.replay(
+                        param, ruleRoute, scopeName, host, port, tls, sni, request, timeout);
             }
 
             @Override
@@ -1489,6 +1494,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
             obj.put("tlsCipher", s.getTlsCipher() != null ? s.getTlsCipher() : "");
             obj.put("detectedProtocol", s.getDetectedProtocol() != null ? s.getDetectedProtocol() : "");
             obj.put("protocolDetails", s.getProtocolDetails() != null ? s.getProtocolDetails() : "");
+            obj.put("notice", s.getNotice());
             obj.put("egressRoute", s.getEgressRoute() != null ? s.getEgressRoute() : "");
             obj.put("tlsPolicy", s.getTlsPolicy());
             obj.put("httpExchanges", s.getHttpExchanges().size());
@@ -1598,7 +1604,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         if (!reqBody.isEmpty()) {
             JSONObject postData = new JSONObject();
             postData.put("mimeType", contentType(reqLines));
-            putHarText(postData, reqBody, redaction);
+            putHarText(postData, reqBody, redaction, exchange.isRequestTruncated(), true);
             request.put("postData", postData);
         }
 
@@ -1619,7 +1625,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         JSONObject content = new JSONObject();
         content.put("size", respBody.length());
         content.put("mimeType", contentType(respLines));
-        putHarText(content, respBody, redaction);
+        putHarText(content, respBody, redaction, exchange.isResponseTruncated(), false);
         response.put("content", content);
         response.put("redirectURL", "");
         response.put("headersSize", respEnd + 4);
@@ -1644,23 +1650,45 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
     /**
      * Writes a body into a HAR object. The input has one char per byte. UTF-8 text stays text.
      * Other bytes become base64. A binary body cannot be redacted, so redaction removes it.
+     *
+     * <p>HAR 1.2 has no encoding field for request bodies. A request uses a custom field.
      */
-    private static void putHarText(JSONObject target, String body, String redaction) {
+    static void putHarText(JSONObject target, String body, String redaction, boolean truncated,
+            boolean requestBody) {
         byte[] bytes = body.getBytes(StandardCharsets.ISO_8859_1);
+        // A cut can split the last character. Remove that part, so the text stays text.
+        int length = truncated ? completeUtf8Length(bytes) : bytes.length;
         String text;
         try {
             text = StandardCharsets.UTF_8.newDecoder()
-                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+                    .decode(java.nio.ByteBuffer.wrap(bytes, 0, length)).toString();
         } catch (java.nio.charset.CharacterCodingException e) {
             if (redaction != null) {
                 target.put("text", "[REDACTED binary body]");
                 return;
             }
             target.put("text", java.util.Base64.getEncoder().encodeToString(bytes));
-            target.put("encoding", "base64");
+            if (requestBody) {
+                target.put("_encoding", "base64");
+                target.put("comment", "The text is base64. The request body is binary.");
+            } else {
+                target.put("encoding", "base64");
+            }
             return;
         }
         target.put("text", redaction != null ? Redactor.redactValue(text, redaction) : text);
+    }
+
+    /** Returns the length without an incomplete UTF-8 character at the end. */
+    private static int completeUtf8Length(byte[] bytes) {
+        for (int i = bytes.length - 1; i >= Math.max(0, bytes.length - 3); i--) {
+            int b = bytes[i] & 0xFF;
+            if ((b & 0xC0) != 0x80) {
+                int size = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+                return i + size > bytes.length ? i : bytes.length;
+            }
+        }
+        return bytes.length;
     }
 
     private static JSONArray toHarHeaders(String[] lines, String redaction) {
@@ -2044,6 +2072,9 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
             if (s.getProtocolDetails() != null && !s.getProtocolDetails().isEmpty()) {
                 addRow(gbc, "crimsonsocks.panel.detail.protocolDetails",
                         s.getProtocolDetails(), info);
+            }
+            if (!s.getNotice().isEmpty()) {
+                addRow(gbc, "crimsonsocks.panel.detail.notice", s.getNotice(), info);
             }
             addRow(gbc, "crimsonsocks.panel.detail.startTime",
                     FULL_TIME_FMT.format(s.getStartTime()), info);

@@ -60,6 +60,7 @@ public class CrimsonSocksParam extends AbstractParam {
     private static final String UPSTREAM_PASSWORD_KEY = BASE_KEY + ".upstreamPassword";
     private static final String UPSTREAM_AUTH_MODE_KEY = BASE_KEY + ".upstreamAuthMode";
     private static final String UPSTREAM_CHAIN_KEY = BASE_KEY + ".upstreamChain";
+    private static final String UPSTREAM_AUTH_HOSTS_KEY = BASE_KEY + ".upstreamAuthHosts";
     private static final String PROXY_DISCOVERY_MODE_KEY = BASE_KEY + ".proxyDiscoveryMode";
     private static final String PAC_URL_KEY = BASE_KEY + ".pacUrl";
     private static final String DNS_MODE_KEY = BASE_KEY + ".dnsMode";
@@ -173,6 +174,8 @@ public class CrimsonSocksParam extends AbstractParam {
     private volatile String upstreamPassword = DEFAULT_UPSTREAM_PASSWORD;
     private volatile String upstreamAuthMode = DEFAULT_UPSTREAM_AUTH_MODE;
     private volatile String upstreamChain = DEFAULT_UPSTREAM_CHAIN;
+    // Discovered proxies that can receive the proxy credentials.
+    private volatile String upstreamAuthHosts = "";
     private volatile String proxyDiscoveryMode = DEFAULT_PROXY_DISCOVERY_MODE;
     private volatile String pacUrl = DEFAULT_PAC_URL;
     private volatile String dnsMode = DEFAULT_DNS_MODE;
@@ -252,6 +255,7 @@ public class CrimsonSocksParam extends AbstractParam {
                 config.getString(UPSTREAM_AUTH_MODE_KEY, DEFAULT_UPSTREAM_AUTH_MODE),
                 VALID_AUTH_TYPES, DEFAULT_UPSTREAM_AUTH_MODE);
         upstreamChain = nullToEmpty(config.getString(UPSTREAM_CHAIN_KEY, DEFAULT_UPSTREAM_CHAIN)).trim();
+        upstreamAuthHosts = nullToEmpty(config.getString(UPSTREAM_AUTH_HOSTS_KEY, "")).trim();
         proxyDiscoveryMode = normalizeChoice(
                 config.getString(PROXY_DISCOVERY_MODE_KEY, DEFAULT_PROXY_DISCOVERY_MODE),
                 VALID_PROXY_DISCOVERY, DEFAULT_PROXY_DISCOVERY_MODE);
@@ -624,6 +628,16 @@ public class CrimsonSocksParam extends AbstractParam {
     public void setUpstreamChain(String chain) {
         this.upstreamChain = chain == null ? "" : chain.trim();
         persist(UPSTREAM_CHAIN_KEY, this.upstreamChain);
+    }
+
+    public String getUpstreamAuthHosts() {
+        return upstreamAuthHosts;
+    }
+
+    /** Sets the discovered proxies (host or host:port) that can receive the credentials. */
+    public void setUpstreamAuthHosts(String hosts) {
+        this.upstreamAuthHosts = hosts == null ? "" : hosts.trim();
+        persist(UPSTREAM_AUTH_HOSTS_KEY, this.upstreamAuthHosts);
     }
 
     public String getProxyDiscoveryMode() {

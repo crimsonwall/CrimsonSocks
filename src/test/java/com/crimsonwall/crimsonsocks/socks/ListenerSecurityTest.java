@@ -17,6 +17,8 @@
  */
 package com.crimsonwall.crimsonsocks.socks;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import com.crimsonwall.crimsonsocks.config.HostRule;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -133,6 +135,154 @@ class ListenerSecurityTest {
             assertThrows(IllegalStateException.class, server::start);
         } finally {
             server.stop();
+        }
+    }
+
+    /** Builds a SOCKS UDP datagram for a host name. */
+    private static DatagramPacket namedDatagram(String host, int number, int relayPort) {
+        byte[] name = host.getBytes(StandardCharsets.US_ASCII);
+        byte[] out = new byte[5 + name.length + 2 + 1];
+        out[3] = 3;
+        out[4] = (byte) name.length;
+        System.arraycopy(name, 0, out, 5, name.length);
+        out[5 + name.length + 1] = 53;
+        out[out.length - 1] = (byte) number;
+        return new DatagramPacket(out, out.length,
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), relayPort));
+    }
+
+    /** Opens a UDP association and returns the relay port. */
+    private static int associate(Socket control) throws Exception {
+        DataInputStream in = new DataInputStream(control.getInputStream());
+        control.getOutputStream().write(new byte[] {5, 1, 0});
+        in.readFully(new byte[2]);
+        control.getOutputStream().write(new byte[] {5, 3, 0, 1, 0, 0, 0, 0, 0, 0});
+        byte[] reply = new byte[10];
+        in.readFully(reply);
+        return ((reply[8] & 0xFF) << 8) | (reply[9] & 0xFF);
+    }
+
+    @Test
+    void slowUdpUpstreamDoesNotDelayTcpConnections() throws Exception {
+        CrimsonSocksParam param = param();
+        param.setConnectTimeoutMs(4000);
+        SocksServer server = new SocksServer(param);
+        // This upstream accepts the TCP connection and never answers.
+        try (ServerSocket silent = new ServerSocket(0);
+                ServerSocket target = new ServerSocket(0)) {
+            param.setUpstreamMode(CrimsonSocksParam.UPSTREAM_SOCKS5);
+            param.setUpstreamHost("127.0.0.1");
+            param.setUpstreamPort(silent.getLocalPort());
+            server.setHostRules(java.util.List.of(new HostRule(
+                    "crimson-direct", "127\\.0\\.0\\.1", true, false,
+                    HostRule.TLS_DEFAULT, "direct")));
+            server.start();
+            try (Socket control = new Socket("127.0.0.1", param.getPort());
+                    DatagramSocket client = new DatagramSocket(0,
+                            InetAddress.getByName("127.0.0.1"));
+                    Socket tcp = new Socket("127.0.0.1", param.getPort())) {
+                int relayPort = associate(control);
+                for (int i = 0; i < 10; i++) {
+                    client.send(namedDatagram("crimson-" + i + ".crimsonwall.com", i, relayPort));
+                }
+                Thread.sleep(300);
+                tcp.setSoTimeout(2000);
+                DataInputStream in = new DataInputStream(tcp.getInputStream());
+                tcp.getOutputStream().write(new byte[] {5, 1, 0});
+                in.readFully(new byte[2]);
+                int port = target.getLocalPort();
+                tcp.getOutputStream().write(new byte[] {
+                        5, 1, 0, 1, 127, 0, 0, 1, (byte) (port >> 8), (byte) port});
+                byte[] reply = new byte[10];
+                in.readFully(reply);
+                assertEquals(0, reply[1]);
+            }
+        } finally {
+            server.stop();
+            server.shutdownResolver();
+        }
+    }
+
+    @Test
+    void queuedDatagramsKeepTheirOrder() throws Exception {
+        CrimsonSocksParam param = param();
+        SocksServer server = new SocksServer(param);
+        try (ServerSocket proxy = new ServerSocket(0);
+                DatagramSocket proxyUdp = new DatagramSocket(0,
+                        InetAddress.getByName("127.0.0.1"))) {
+            // A small SOCKS5 proxy that answers the UDP request late.
+            Thread upstream = new Thread(() -> {
+                try (Socket socket = proxy.accept()) {
+                    DataInputStream in = new DataInputStream(socket.getInputStream());
+                    in.readFully(new byte[3]);
+                    socket.getOutputStream().write(new byte[] {5, 0});
+                    in.readFully(new byte[10]);
+                    Thread.sleep(700);
+                    int port = proxyUdp.getLocalPort();
+                    socket.getOutputStream().write(new byte[] {
+                            5, 0, 0, 1, 127, 0, 0, 1, (byte) (port >> 8), (byte) port});
+                    in.read(); // Stay open until the client closes.
+                } catch (Exception e) {
+                    // The test fails on the missing datagrams.
+                }
+            });
+            upstream.setDaemon(true);
+            upstream.start();
+            param.setUpstreamMode(CrimsonSocksParam.UPSTREAM_SOCKS5);
+            param.setUpstreamHost("127.0.0.1");
+            param.setUpstreamPort(proxy.getLocalPort());
+            server.start();
+            try (Socket control = new Socket("127.0.0.1", param.getPort());
+                    DatagramSocket client = new DatagramSocket(0,
+                            InetAddress.getByName("127.0.0.1"))) {
+                int relayPort = associate(control);
+                for (int i = 0; i < 5; i++) {
+                    client.send(namedDatagram("crimsonwall.com", i, relayPort));
+                    Thread.sleep(20);
+                }
+                proxyUdp.setSoTimeout(5000);
+                for (int i = 0; i < 5; i++) {
+                    DatagramPacket received = new DatagramPacket(new byte[100], 100);
+                    proxyUdp.receive(received);
+                    assertEquals(i, received.getData()[received.getLength() - 1]);
+                }
+            }
+        } finally {
+            server.stop();
+            server.shutdownResolver();
+        }
+    }
+
+    @Test
+    void aRunningOpenListenerIsRefusedAndStopped() throws Exception {
+        CrimsonSocksParam param = param();
+        param.setBindAddress("0.0.0.0");
+        param.setAuthMode(CrimsonSocksParam.AUTH_USERNAME_PASSWORD);
+        param.setAuthUsername("crimson-user");
+        param.setAuthPassword("CW-password");
+        SocksServer server = new SocksServer(param);
+        server.start();
+        try {
+            // A profile import can do this while the server runs.
+            param.setAuthMode(CrimsonSocksParam.AUTH_NONE);
+            try (Socket client = new Socket("127.0.0.1", param.getPort())) {
+                client.setSoTimeout(3000);
+                client.getOutputStream().write(new byte[] {5, 1, 0});
+                int first;
+                try {
+                    first = client.getInputStream().read();
+                } catch (java.net.SocketException e) {
+                    first = -1; // reset
+                }
+                assertEquals(-1, first);
+            }
+            // The bind address in the settings must not hide the real listener.
+            param.setBindAddress("127.0.0.1");
+            assertThrows(IllegalStateException.class, server::enforceListenerAuth);
+            assertFalse(server.isRunning());
+        } finally {
+            server.stop();
+            server.shutdownResolver();
         }
     }
 }

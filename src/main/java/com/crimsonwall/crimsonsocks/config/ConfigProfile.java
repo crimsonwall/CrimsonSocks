@@ -62,6 +62,7 @@ public final class ConfigProfile {
                 p.getUpstreamPassword()));
         s.put("upstreamAuthMode", p.getUpstreamAuthMode());
         s.put("upstreamChain", p.getUpstreamChain());
+        s.put("upstreamAuthHosts", p.getUpstreamAuthHosts());
         s.put("proxyDiscoveryMode", p.getProxyDiscoveryMode());
         s.put("pacUrl", p.getPacUrl());
         s.put("dnsMode", p.getDnsMode());
@@ -159,6 +160,7 @@ public final class ConfigProfile {
                 CrimsonSocksParam.PasswordObfuscator.deobfuscate(s.optString("upstreamPassword", "")));
         if (s.containsKey("upstreamAuthMode")) p.setUpstreamAuthMode(s.optString("upstreamAuthMode", p.getUpstreamAuthMode()));
         if (s.containsKey("upstreamChain")) p.setUpstreamChain(s.optString("upstreamChain", ""));
+        if (s.containsKey("upstreamAuthHosts")) p.setUpstreamAuthHosts(s.optString("upstreamAuthHosts", ""));
         if (s.containsKey("proxyDiscoveryMode")) p.setProxyDiscoveryMode(s.optString("proxyDiscoveryMode", p.getProxyDiscoveryMode()));
         if (s.containsKey("pacUrl")) p.setPacUrl(s.optString("pacUrl", ""));
         if (s.containsKey("dnsMode")) p.setDnsMode(s.optString("dnsMode", p.getDnsMode()));

@@ -91,10 +91,28 @@ public final class EgressRoute {
 
     private final List<Hop> hops;
     private final String description;
+    // A message for the user about this route. It can be null.
+    private final String notice;
 
     private EgressRoute(List<Hop> hops, String description) {
+        this(hops, description, null);
+    }
+
+    private EgressRoute(List<Hop> hops, String description, String notice) {
         this.hops = Collections.unmodifiableList(new ArrayList<>(hops));
         this.description = description;
+        this.notice = notice;
+    }
+
+    public String getNotice() {
+        return notice;
+    }
+
+    /** True if the route needs PAC or system proxy lookup. That lookup can block. */
+    static boolean needsDiscovery(CrimsonSocksParam param, String ruleRoute) {
+        String discovery = param.getProxyDiscoveryMode();
+        return (ruleRoute == null || ruleRoute.trim().isEmpty())
+                && ("SYSTEM".equals(discovery) || "PAC".equals(discovery));
     }
 
     public List<Hop> getHops() {
@@ -167,8 +185,7 @@ public final class EgressRoute {
                 if (proxy.address() instanceof InetSocketAddress) {
                     InetSocketAddress addr = (InetSocketAddress) proxy.address();
                     HopType type = proxy.type() == Proxy.Type.SOCKS ? HopType.SOCKS5 : HopType.HTTP;
-                    Hop hop = discoveredHop(param, type, addr.getHostString(), addr.getPort());
-                    return new EgressRoute(Collections.singletonList(hop), describeHop(hop));
+                    return discoveredRoute(param, type, addr.getHostString(), addr.getPort(), "");
                 }
             }
         } catch (Exception e) {
@@ -203,8 +220,7 @@ public final class EgressRoute {
             } else {
                 type = HopType.HTTP;
             }
-            Hop hop = discoveredHop(param, type, hp.host, hp.port);
-            return new EgressRoute(Collections.singletonList(hop), "PAC " + describeHop(hop));
+            return discoveredRoute(param, type, hp.host, hp.port, "PAC ");
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
@@ -219,14 +235,41 @@ public final class EgressRoute {
                 && port == param.getUpstreamPort();
     }
 
-    /** Builds a discovered hop. Other proxies never get the global credentials. */
-    private static Hop discoveredHop(CrimsonSocksParam param, HopType type, String host,
-            int port) {
+    /** True if the user allows this discovered proxy to receive the proxy credentials. */
+    private static boolean isCredentialHost(CrimsonSocksParam param, String host, int port) {
         if (isConfiguredUpstream(param, host, port)) {
-            return new Hop(type, host, port, param.getUpstreamUsername(),
-                    param.getUpstreamPassword(), param.getUpstreamAuthMode());
+            return true;
         }
-        return new Hop(type, host, port, "", "", "BASIC");
+        for (String entry : param.getUpstreamAuthHosts().split("[,;\\s]+")) {
+            // An entry without a port allows all ports of that host.
+            HostPort allowed = HostPort.parse(entry, -1);
+            if (!allowed.host.isEmpty() && allowed.host.equalsIgnoreCase(host)
+                    && (allowed.port == -1 || allowed.port == port)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Builds the route to a discovered proxy. Other proxies never get the credentials. */
+    private static EgressRoute discoveredRoute(CrimsonSocksParam param, HopType type,
+            String host, int port, String prefix) {
+        Hop hop;
+        String notice = null;
+        if (isCredentialHost(param, host, port)) {
+            hop = new Hop(type, host, port, param.getUpstreamUsername(),
+                    param.getUpstreamPassword(), param.getUpstreamAuthMode());
+        } else {
+            hop = new Hop(type, host, port, "", "", "BASIC");
+            boolean hasCredentials = !param.getUpstreamUsername().isEmpty()
+                    || !param.getUpstreamPassword().isEmpty()
+                    || "NEGOTIATE".equals(param.getUpstreamAuthMode());
+            if (hasCredentials && !"NONE".equals(param.getUpstreamAuthMode())) {
+                notice = "Proxy credentials were not sent to " + HostPort.format(host, port)
+                        + ". To allow this proxy, add it to the credential hosts in Options.";
+            }
+        }
+        return new EgressRoute(Collections.singletonList(hop), prefix + describeHop(hop), notice);
     }
 
     private static int defaultPort(String kind) {

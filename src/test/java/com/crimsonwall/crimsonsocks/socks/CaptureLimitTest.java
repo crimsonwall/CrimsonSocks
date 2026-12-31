@@ -85,4 +85,29 @@ class CaptureLimitTest {
         assertEquals(0, s.getCaptureUpLength());
         assertTrue(s.isCaptureUpTruncated());
     }
+
+    @Test
+    void newStreamsKeepCaptureWhenOldStreamsHoldTheCap() {
+        CrimsonSocksParam param = new CrimsonSocksParam();
+        param.setMaxTotalCaptureBytes(2 * 1024 * 1024);
+        SocksServer server = new SocksServer(param);
+        // Old streams stay active, so the server cannot evict them. They leave little room.
+        for (int i = 0; i < 4; i++) {
+            StreamSession old = session();
+            server.registerSession(old);
+            byte[] body = new byte[100 * 1024];
+            for (int j = 0; j < 2; j++) {
+                old.addHttpExchange(body, body, "CW-old");
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            StreamSession next = session();
+            server.registerSession(next);
+            next.addHttpExchange(new byte[150 * 1024], new byte[150 * 1024], "CW-new");
+            next.captureUp(new byte[500], 0, 500);
+            assertEquals(1, next.getHttpExchanges().size());
+            assertEquals(500, next.getCaptureUpLength());
+        }
+        assertTrue(server.getRetainedBytes() <= 2 * 1024 * 1024, "" + server.getRetainedBytes());
+    }
 }

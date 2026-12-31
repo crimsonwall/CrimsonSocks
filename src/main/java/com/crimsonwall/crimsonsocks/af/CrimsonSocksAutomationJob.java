@@ -91,6 +91,7 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
                 + "    upstreamAuthMode: BASIC\n"
                 + "    upstreamUsername: \"\"\n"
                 + "    upstreamPassword: \"\"\n"
+                + "    upstreamAuthHosts: \"\"\n"
                 + "    upstreamChain: \"\"\n";
     }
 
@@ -148,6 +149,9 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
             }
             if (parameters.getUpstreamPassword() != null) {
                 p.setUpstreamPassword(parameters.getUpstreamPassword());
+            }
+            if (parameters.getUpstreamAuthHosts() != null) {
+                p.setUpstreamAuthHosts(parameters.getUpstreamAuthHosts());
             }
             if (parameters.getUpstreamChain() != null) {
                 p.setUpstreamChain(parameters.getUpstreamChain());
@@ -241,6 +245,7 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
         private String upstreamAuthMode;
         private String upstreamUsername;
         private String upstreamPassword;
+        private String upstreamAuthHosts;
         private String upstreamChain;
 
         public String getAction() { return action; }
@@ -267,6 +272,9 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
         public void setUpstreamUsername(String v) { upstreamUsername = v; }
         public String getUpstreamPassword() { return upstreamPassword; }
         public void setUpstreamPassword(String v) { upstreamPassword = v; }
+        // Discovered proxies that can receive the proxy credentials.
+        public String getUpstreamAuthHosts() { return upstreamAuthHosts; }
+        public void setUpstreamAuthHosts(String v) { upstreamAuthHosts = v; }
         public String getUpstreamChain() { return upstreamChain; }
         public void setUpstreamChain(String v) { upstreamChain = v; }
     }

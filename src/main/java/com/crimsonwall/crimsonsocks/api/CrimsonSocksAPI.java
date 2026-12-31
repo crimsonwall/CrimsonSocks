@@ -606,6 +606,7 @@ public class CrimsonSocksAPI extends ApiImplementor {
                 s.getDetectedProtocol() != null ? s.getDetectedProtocol() : "");
         vals.put("protocolDetails",
                 s.getProtocolDetails() != null ? s.getProtocolDetails() : "");
+        vals.put("notice", s.getNotice());
         vals.put("egressRoute", s.getEgressRoute() != null ? s.getEgressRoute() : "");
         vals.put("tlsPolicy", s.getTlsPolicy());
         vals.put("tlsSni", s.getTlsSni() != null ? s.getTlsSni() : "");

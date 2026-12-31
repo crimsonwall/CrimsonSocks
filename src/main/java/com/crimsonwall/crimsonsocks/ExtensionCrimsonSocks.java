@@ -130,6 +130,8 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         @Override
         public void sessionChanged(Session session) {
             SocksServer server = socksServer;
+            // Exchanges that are still in work belong to the old ZAP session.
+            HistoryPublisher.newSessionGeneration();
             if (server != null) {
                 server.clearHistoryIds();
             }
@@ -276,7 +278,12 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         }
         if (running) {
             if (!server.bindSettingsChanged()) {
-                updatePanelStatus();
+                // Authentication can be off now. Then this call stops the server and fails.
+                try {
+                    server.enforceListenerAuth();
+                } finally {
+                    updatePanelStatus();
+                }
                 return;
             }
             server.stop();

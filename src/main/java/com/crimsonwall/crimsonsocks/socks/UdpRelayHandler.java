@@ -37,14 +37,17 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -58,6 +61,11 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
 
     private static final Logger LOGGER = LogManager.getLogger(UdpRelayHandler.class);
     private static final int MAX_DESTINATIONS = 1024;
+    // Limits for datagrams that wait for a route.
+    private static final int MAX_QUEUED_PER_DESTINATION = 32;
+    private static final long MAX_QUEUED_BYTES = 1024 * 1024;
+    // A failed route is not tried again before this time ends.
+    private static final long FAILURE_CACHE_MS = 5000;
 
     private final SocksServer server;
     private final CrimsonSocksParam param;
@@ -65,11 +73,14 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
     private final Channel controlChannel;
     private final String defaultRuleRoute;
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    // Decision per "host:port". It is read and written on the event loop only.
-    private final Map<String, CompletableFuture<Decision>> decisions = new HashMap<>();
+    // State per "host:port". It is read and written on the event loop only.
+    private final Map<String, Destination> destinations = new HashMap<>();
+    private long queuedBytes;
     // Remote addresses that the client has sent to.
     private final Set<String> knownTargets = ConcurrentHashMap.newKeySet();
-    private final Map<String, UpstreamSocks5Udp> upstreams = new ConcurrentHashMap<>();
+    // One future per upstream proxy. All destinations of that proxy share it.
+    private final Map<String, CompletableFuture<UpstreamSocks5Udp>> upstreams =
+            new ConcurrentHashMap<>();
     private volatile InetSocketAddress clientUdpAddress;
     private volatile Channel udpChannel;
     private volatile ChannelFuture remoteBind;
@@ -85,6 +96,13 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
             this.upstream = upstream;
             this.blocked = blocked;
         }
+    }
+
+    /** The route of one destination and the datagrams that wait for it. */
+    private static final class Destination {
+        final Deque<byte[]> waiting = new ArrayDeque<>();
+        Decision decision;
+        boolean failed;
     }
 
     public UdpRelayHandler(SocksServer server, CrimsonSocksParam param, StreamSession session,
@@ -205,56 +223,127 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
             server.updateSession(session);
         }
 
-        String destination = host + ":" + port;
-        if (decisions.size() >= MAX_DESTINATIONS && !decisions.containsKey(destination)) {
-            decisions.clear();
-        }
-        CompletableFuture<Decision> decision =
-                decisions.computeIfAbsent(destination, k -> decide(host, port));
-        decision.whenComplete((result, error) -> ctx.executor().execute(() -> {
-            if (error != null) {
-                decisions.remove(destination, decision);
-                session.setProtocolDetails("UDP blocked: " + error.getMessage());
-            } else {
-                send(result, host, port, payload);
-            }
-        }));
+        forward(ctx, host, port, payload);
     }
 
-    /** Selects the route for one destination. This can block, so it uses the resolver pool. */
+    /** Sends a datagram, or holds it in arrival order until the route is known. */
+    private void forward(ChannelHandlerContext ctx, String host, int port, byte[] payload) {
+        String name = host + ":" + port;
+        Destination destination = destinations.get(name);
+        boolean created = destination == null;
+        if (created) {
+            if (destinations.size() >= MAX_DESTINATIONS) {
+                destinations.clear();
+                queuedBytes = 0;
+            }
+            destination = new Destination();
+            destinations.put(name, destination);
+        }
+        if (destination.decision != null) {
+            send(destination.decision, host, port, payload);
+            return;
+        }
+        // Drop the datagram if the route failed or the queue is full. UDP permits loss.
+        if (!destination.failed && destination.waiting.size() < MAX_QUEUED_PER_DESTINATION
+                && queuedBytes + payload.length <= MAX_QUEUED_BYTES) {
+            destination.waiting.add(payload);
+            queuedBytes += payload.length;
+        }
+        if (created) {
+            Destination pending = destination;
+            decide(host, port).whenComplete((result, error) -> ctx.executor()
+                    .execute(() -> onDecided(ctx, name, host, port, pending, result, error)));
+        }
+    }
+
+    private void onDecided(ChannelHandlerContext ctx, String name, String host, int port,
+            Destination destination, Decision result, Throwable error) {
+        if (destinations.get(name) != destination) {
+            return; // The table was cleared.
+        }
+        if (error != null) {
+            destination.failed = true;
+            session.setProtocolDetails("UDP blocked: " + error.getMessage());
+            ctx.executor().schedule(() -> {
+                destinations.remove(name, destination);
+            }, FAILURE_CACHE_MS, TimeUnit.MILLISECONDS);
+        } else {
+            destination.decision = result;
+        }
+        byte[] payload;
+        while ((payload = destination.waiting.poll()) != null) {
+            queuedBytes -= payload.length;
+            if (result != null) {
+                send(result, host, port, payload);
+            }
+        }
+    }
+
+    /** Selects the route for one destination. This can block, so it uses the UDP pool. */
     private CompletableFuture<Decision> decide(String host, int port) {
-        ExecutorService resolver = server != null ? server.getResolverExecutor() : null;
-        Supplier<Decision> work = () -> {
+        Executor executor = udpExecutor();
+        return CompletableFuture.supplyAsync(() -> {
             SocksServer.Routing routing = server != null ? server.resolveRouting(host) : null;
             String ruleRoute = routing != null && routing.getRuleName() != null
                     ? routing.getRoute() : defaultRuleRoute;
             EgressRoute route = EgressRoute.fromConfig(param, ruleRoute, host, port);
-            try {
-                if (route.isDirect()) {
-                    InetAddress address = DnsResolver.resolveAll(param, host).get(0);
-                    return new Decision(new InetSocketAddress(address, port), null, null);
-                }
-                if (route.getHops().size() == 1
-                        && route.getHops().get(0).getType() == EgressRoute.HopType.SOCKS5) {
-                    return new Decision(null, upstream(route.getHops().get(0)), null);
-                }
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+            if (route.getNotice() != null) {
+                session.addNotice(route.getNotice());
             }
-            return new Decision(null, null, "upstream route does not support UDP");
-        };
-        return resolver != null
-                ? CompletableFuture.supplyAsync(work, resolver)
-                : CompletableFuture.supplyAsync(work);
+            return route;
+        }, executor).thenCompose(route -> {
+            if (route.isDirect()) {
+                try {
+                    InetAddress address = DnsResolver.resolveAll(param, host).get(0);
+                    return CompletableFuture.completedFuture(
+                            new Decision(new InetSocketAddress(address, port), null, null));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+            if (route.getHops().size() == 1
+                    && route.getHops().get(0).getType() == EgressRoute.HopType.SOCKS5) {
+                return upstream(route.getHops().get(0))
+                        .thenApply(udp -> new Decision(null, udp, null));
+            }
+            return CompletableFuture.completedFuture(
+                    new Decision(null, null, "upstream route does not support UDP"));
+        });
     }
 
-    private synchronized UpstreamSocks5Udp upstream(EgressRoute.Hop hop) throws IOException {
+    private Executor udpExecutor() {
+        return server != null ? server.getUdpExecutor() : ForkJoinPool.commonPool();
+    }
+
+    /** Returns the shared association of one upstream proxy. It does not block the caller. */
+    private CompletableFuture<UpstreamSocks5Udp> upstream(EgressRoute.Hop hop) {
         String hopKey = hop.getHost() + ":" + hop.getPort() + ":" + hop.getUsername();
-        UpstreamSocks5Udp existing = upstreams.get(hopKey);
+        CompletableFuture<UpstreamSocks5Udp> created = new CompletableFuture<>();
+        CompletableFuture<UpstreamSocks5Udp> existing = upstreams.putIfAbsent(hopKey, created);
         if (existing != null) {
             return existing;
         }
-        UpstreamSocks5Udp udp = new UpstreamSocks5Udp(hop.getHost(), hop.getPort(),
+        udpExecutor().execute(() -> {
+            try {
+                UpstreamSocks5Udp udp = openUpstream(hop, hopKey, created);
+                if (closed.get()) {
+                    udp.close();
+                    throw new IOException("UDP association closed");
+                }
+                created.complete(udp);
+            } catch (IOException | RuntimeException e) {
+                created.completeExceptionally(e);
+                // Keep the failure for a short time, so new datagrams do not connect again.
+                CompletableFuture.delayedExecutor(FAILURE_CACHE_MS, TimeUnit.MILLISECONDS)
+                        .execute(() -> upstreams.remove(hopKey, created));
+            }
+        });
+        return created;
+    }
+
+    private UpstreamSocks5Udp openUpstream(EgressRoute.Hop hop, String hopKey,
+            CompletableFuture<UpstreamSocks5Udp> future) throws IOException {
+        return new UpstreamSocks5Udp(hop.getHost(), hop.getPort(),
                 hop.getUsername(), hop.getPassword(),
                 Math.max(1000, param.getConnectTimeoutMs()), new UpstreamSocks5Udp.Listener() {
                     @Override
@@ -267,18 +356,22 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
 
                     @Override
                     public void onClosed(String reason) {
-                        upstreams.remove(hopKey);
+                        upstreams.remove(hopKey, future);
+                        Channel ch = udpChannel;
+                        if (ch != null) {
+                            ch.eventLoop().execute(() -> forgetUpstream(future.getNow(null)));
+                        }
                         if (!closed.get()) {
                             session.setProtocolDetails(reason);
                         }
                     }
                 });
-        if (closed.get()) {
-            udp.close();
-            throw new IOException("UDP association closed");
-        }
-        upstreams.put(hopKey, udp);
-        return udp;
+    }
+
+    /** Removes the routes of a closed association. The next datagram opens a new one. */
+    private void forgetUpstream(UpstreamSocks5Udp udp) {
+        destinations.values().removeIf(
+                d -> d.decision != null && udp != null && d.decision.upstream == udp);
     }
 
     private void send(Decision decision, String host, int port, byte[] payload) {
@@ -420,7 +513,7 @@ public class UdpRelayHandler extends SimpleChannelInboundHandler<DatagramPacket>
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        upstreams.values().forEach(UpstreamSocks5Udp::close);
+        upstreams.values().forEach(f -> f.thenAccept(UpstreamSocks5Udp::close));
         upstreams.clear();
         ChannelFuture remote = remoteBind;
         if (remote != null) {

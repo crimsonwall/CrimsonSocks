@@ -51,9 +51,13 @@ public final class HistoryPublisher {
     private HistoryPublisher() {
     }
 
-    private static final int MAX_QUEUED_TASKS = 256;
+    // The byte limit protects the memory. The count limit is a second guard.
+    private static final int MAX_QUEUED_TASKS = 10_000;
     private static final long MAX_QUEUED_BYTES = 64L * 1024 * 1024;
     private static final AtomicLong QUEUED_BYTES = new AtomicLong();
+    private static final Object GENERATION_LOCK = new Object();
+    // Changes with each ZAP session. Writes are guarded by GENERATION_LOCK.
+    private static volatile long sessionGeneration;
     private static final BlockingQueue<Runnable> QUEUE =
             new LinkedBlockingQueue<>(MAX_QUEUED_TASKS);
 
@@ -78,11 +82,11 @@ public final class HistoryPublisher {
     }
 
     /**
-     * Publishes or records a complete request/response pair. When {@code publishToHistory} is
-     * false the exchange is still recorded on the session (for the HTTP tab/HAR export) without
-     * creating a ZAP History entry.
+     * Records a complete request/response pair. The session gets the exchange at once, for the HTTP
+     * tab and HAR export. Only the History write waits in the queue.
      *
-     * @param done runs after the session holds the exchange; it can be {@code null}
+     * @param publishToHistory false to make no ZAP History entry
+     * @param done runs after the session changes; it can be {@code null}
      */
     public static void publish(byte[] requestBytes, byte[] responseBytes, String hostname,
             String scheme, StreamSession session, boolean publishToHistory, Runnable done) {
@@ -90,28 +94,62 @@ public final class HistoryPublisher {
                 || responseBytes == null || responseBytes.length == 0) {
             return;
         }
+        long generation = sessionGeneration;
+        HttpMessage msg;
+        try {
+            msg = buildMessage(requestBytes, responseBytes, hostname, scheme);
+        } catch (HttpMalformedHeaderException | RuntimeException e) {
+            LOGGER.debug("Failed to process HTTP exchange: {}", e.getMessage());
+            return;
+        }
+        if (msg == null) {
+            return;
+        }
+        StreamSession.HttpExchange exchange = session == null
+                ? null
+                : session.addHttpExchange(requestBytes, responseBytes, summarize(msg));
+        if (done != null) {
+            done.run();
+        }
+        if (!publishToHistory) {
+            return;
+        }
         long size = (long) requestBytes.length + responseBytes.length;
         if (QUEUED_BYTES.addAndGet(size) > MAX_QUEUED_BYTES) {
             QUEUED_BYTES.addAndGet(-size);
-            LOGGER.warn("History queue is full. One HTTP exchange is not recorded.");
+            reportFullQueue(session);
             return;
         }
         try {
             WORKER.execute(new Task(size, () -> {
-                persist(requestBytes, responseBytes, hostname, scheme, session,
-                        publishToHistory);
+                persist(msg, exchange, generation);
                 if (done != null) {
                     done.run();
                 }
             }));
         } catch (RejectedExecutionException e) {
             QUEUED_BYTES.addAndGet(-size);
-            LOGGER.warn("History queue is full. One HTTP exchange is not recorded.");
+            reportFullQueue(session);
+        }
+    }
+
+    private static void reportFullQueue(StreamSession session) {
+        LOGGER.warn("History queue is full. One HTTP exchange is not in History.");
+        if (session != null) {
+            session.addNotice("The History queue was full. Some exchanges are not in History.");
+        }
+    }
+
+    /** Marks a ZAP session change. History IDs from older work are then not used. */
+    public static void newSessionGeneration() {
+        synchronized (GENERATION_LOCK) {
+            sessionGeneration++;
         }
     }
 
     /** Drops the waiting exchanges, for example before the ZAP session changes. */
     public static void discardPending() {
+        newSessionGeneration();
         List<Runnable> pending = new ArrayList<>();
         QUEUE.drainTo(pending);
         for (Runnable task : pending) {
@@ -141,33 +179,35 @@ public final class HistoryPublisher {
         }
     }
 
-    private static void persist(byte[] requestBytes, byte[] responseBytes, String hostname,
-            String scheme, StreamSession session, boolean publishToHistory) {
+    private static void persist(
+            HttpMessage msg, StreamSession.HttpExchange exchange, long generation) {
         try {
-            HttpMessage msg = buildMessage(requestBytes, responseBytes, hostname, scheme);
-            if (msg == null) {
+            Session zapSession = Model.getSingleton().getSession();
+            if (zapSession == null || generation != sessionGeneration) {
                 return;
             }
-            int historyId = -1;
-            if (publishToHistory) {
-                Session zapSession = Model.getSingleton().getSession();
-                if (zapSession != null) {
-                    HistoryReference historyRef = new HistoryReference(
-                            zapSession, HistoryReference.TYPE_PROXIED, msg);
-                    msg.setHistoryRef(historyRef);
-                    historyId = historyRef.getHistoryId();
-                    Runnable show = () -> show(zapSession, historyRef, msg);
-                    // Only the Sites tree and History tab update belong to the UI thread.
-                    if (View.isInitialised()) {
-                        EventQueue.invokeLater(show);
-                    } else {
-                        show.run();
-                    }
+            HistoryReference historyRef = new HistoryReference(
+                    zapSession, HistoryReference.TYPE_PROXIED, msg);
+            msg.setHistoryRef(historyRef);
+            synchronized (GENERATION_LOCK) {
+                // The ZAP session can change during the database write.
+                if (generation != sessionGeneration) {
+                    return;
+                }
+                if (exchange != null) {
+                    exchange.setHistoryId(historyRef.getHistoryId());
                 }
             }
-            if (session != null) {
-                String summary = summarize(msg);
-                session.addHttpExchange(requestBytes, responseBytes, summary, historyId);
+            Runnable show = () -> {
+                if (generation == sessionGeneration) {
+                    show(zapSession, historyRef, msg);
+                }
+            };
+            // Only the Sites tree and History tab update belong to the UI thread.
+            if (View.isInitialised()) {
+                EventQueue.invokeLater(show);
+            } else {
+                show.run();
             }
         } catch (Exception e) {
             LOGGER.debug("Failed to process HTTP exchange: {}", e.getMessage());

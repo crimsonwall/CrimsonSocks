@@ -153,6 +153,11 @@ public class Socks5ConnectHandler extends ChannelInboundHandlerAdapter {
         UpstreamConnector.connect(ctx.channel(), server, param, targetHost, targetPort,
                 routing.getRoute(), new UpstreamConnector.Callback() {
                     @Override
+                    public void onNotice(String notice) {
+                        newSession.addNotice(notice);
+                    }
+
+                    @Override
                     public void onRoute(String description) {
                         newSession.setEgressRoute(description);
                     }

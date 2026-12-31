@@ -74,20 +74,24 @@ public final class UpstreamTester {
         long start = System.nanoTime();
         int timeout = Math.max(500, Math.min(timeoutMs, 60_000));
         java.net.Socket socket = null;
+        // The route notice tells why the proxy did not get the credentials.
+        String notice = "";
         try {
             TargetPolicy.check(targetPort == 443, targetHost, targetPort);
             com.crimsonwall.crimsonsocks.socks.EgressRoute route =
                     com.crimsonwall.crimsonsocks.socks.EgressRoute.fromConfig(
                             param, ruleRoute, targetHost, targetPort);
+            notice = route.getNotice() == null ? "" : " " + route.getNotice();
             socket = com.crimsonwall.crimsonsocks.socks.EgressClient.connect(
                     param, route, targetHost, targetPort, timeout);
             return new Result(true, elapsed(start),
                     "Connected via " + route.getDescription() + " to "
-                            + targetHost + ":" + targetPort);
+                            + targetHost + ":" + targetPort + notice);
         } catch (Exception e) {
             String msg = e.getMessage();
             return new Result(false, elapsed(start),
-                    msg != null && !msg.isEmpty() ? msg : e.getClass().getSimpleName());
+                    (msg != null && !msg.isEmpty() ? msg : e.getClass().getSimpleName())
+                            + notice);
         } finally {
             if (socket != null) {
                 try {

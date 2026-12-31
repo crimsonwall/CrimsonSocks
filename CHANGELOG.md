@@ -2,8 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- A credential hosts setting (`upstreamAuthHosts`) names the PAC or system proxies that can receive the proxy credentials.
+- The stream details, API and JSON export show a notice when data or credentials are held back.
+
 ### Fixed
 
+- A full capture limit removes old data from the largest streams. New streams keep their capture.
+- Slow UDP destinations no longer delay TCP connections. UDP datagrams keep their order, and a closed upstream association is opened again.
+- PAC and system proxy modes can authenticate to the listed proxies.
+- A running non-loopback server stops if authentication is turned off.
+- A chunked or close-delimited body over 10 MiB, or a very large `Content-Length`, no longer ends HTTP capture.
+- The HTTP tab keeps exchanges when the History queue is full. History IDs from an old ZAP session are not used.
+- Replay in Protected mode checks the scope with the target name.
+- HAR export marks a binary request body with `_encoding`, and keeps a cut text body as text.
 - TLS interception sends a TLS close_notify when the client half-closes instead of a raw TCP FIN, so HTTP/2 streams close cleanly instead of ending in a `decode_error` alert.
 
 ## [1.1.1] - 2026-12-30

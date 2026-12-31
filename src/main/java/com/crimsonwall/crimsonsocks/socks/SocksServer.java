@@ -91,6 +91,7 @@ public class SocksServer {
     private volatile EventLoopGroup workerGroup;
     private volatile Channel serverChannel;
     private volatile ExecutorService resolverExecutor;
+    private volatile ExecutorService udpExecutor;
     private volatile String lastError;
     // Settings that the running server was started with.
     private volatile String startedAddress;
@@ -103,6 +104,8 @@ public class SocksServer {
     /** Retained sessions (active and closed), keyed by session ID. */
     private final ConcurrentMap<Long, StreamSession> sessions = new ConcurrentHashMap<>();
     private final AtomicLong retainedCaptureBytes = new AtomicLong(0);
+    // Only one thread at a time removes data from active sessions.
+    private final Object shedLock = new Object();
 
     public SocksServer(CrimsonSocksParam param) {
         this.param = param;
@@ -146,6 +149,7 @@ public class SocksServer {
      */
     public synchronized void start() throws Exception {
         if (isRunning()) {
+            enforceListenerAuth();
             LOGGER.debug("SOCKS server already running on {}", getListenAddress());
             return;
         }
@@ -196,11 +200,37 @@ public class SocksServer {
         } catch (UnknownHostException e) {
             loopback = false;
         }
-        boolean auth = param.isAuthRequired() && !param.getAuthUsername().isEmpty()
-                && !param.getAuthPassword().isEmpty();
-        if (!loopback && !auth) {
+        if (!loopback && !hasAuthentication()) {
             lastError = "A non-loopback bind address needs authentication: "
                     + param.getBindAddress();
+            throw new IllegalStateException(lastError);
+        }
+    }
+
+    private boolean hasAuthentication() {
+        return param.isAuthRequired() && !param.getAuthUsername().isEmpty()
+                && !param.getAuthPassword().isEmpty();
+    }
+
+    /** True if a listener on this address accepts clients without authentication. */
+    boolean isOpenProxy(InetSocketAddress listener) {
+        return listener != null && listener.getAddress() != null
+                && !listener.getAddress().isLoopbackAddress() && !hasAuthentication();
+    }
+
+    /**
+     * Stops a running server that became an open proxy. It checks the address that the server
+     * listens on, not the address in the settings.
+     *
+     * @throws IllegalStateException if the server was stopped
+     */
+    public synchronized void enforceListenerAuth() {
+        InetSocketAddress listener = getListenAddress();
+        if (isOpenProxy(listener)) {
+            stop();
+            lastError = "Server stopped: a non-loopback listener needs authentication: "
+                    + listener.getHostString();
+            LOGGER.warn(lastError);
             throw new IllegalStateException(lastError);
         }
     }
@@ -339,9 +369,36 @@ public class SocksServer {
         long max = param.getMaxTotalCaptureBytes();
         if (max > 0 && total > max) {
             evictOldestTerminal(source.getId(), total, max);
-            // Active sessions cannot be evicted. Drop the parsed data of the source instead.
+            // Active sessions cannot be evicted. Remove old data from the largest sessions.
             if (retainedCaptureBytes.get() > max && delta > 0) {
-                source.trimRetained();
+                shedLargest(max);
+            }
+        }
+    }
+
+    /**
+     * Removes old data from the sessions that hold the most bytes. It frees a little more than
+     * necessary, so the next bytes do not start a new pass immediately.
+     */
+    private void shedLargest(long max) {
+        long goal = max - max / 16;
+        synchronized (shedLock) {
+            while (retainedCaptureBytes.get() > goal) {
+                StreamSession largest = null;
+                long largestBytes = 0;
+                for (StreamSession s : sessions.values()) {
+                    long bytes = s.getCapturedBytesTotal();
+                    if (bytes > largestBytes) {
+                        largest = s;
+                        largestBytes = bytes;
+                    }
+                }
+                long freed = largest == null
+                        ? 0 : largest.shed(retainedCaptureBytes.get() - goal);
+                if (freed <= 0) {
+                    return;
+                }
+                retainedCaptureBytes.addAndGet(-freed);
             }
         }
     }
@@ -496,25 +553,38 @@ public class SocksServer {
     }
 
     public synchronized ExecutorService getResolverExecutor() {
-        ExecutorService executor = resolverExecutor;
-        if (executor == null || executor.isShutdown()) {
-            int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
-            executor = Executors.newFixedThreadPool(threads, r -> {
-                Thread t = new Thread(r, "CrimsonSocks-Resolver");
-                t.setDaemon(true);
-                return t;
-            });
-            resolverExecutor = executor;
+        if (resolverExecutor == null || resolverExecutor.isShutdown()) {
+            resolverExecutor = newPool("CrimsonSocks-Resolver");
         }
-        return executor;
+        return resolverExecutor;
     }
 
-    /** Shuts down the resolver executor (called on add-on unload). */
+    /** UDP work has its own threads. A slow UDP destination must not delay TCP connections. */
+    synchronized ExecutorService getUdpExecutor() {
+        if (udpExecutor == null || udpExecutor.isShutdown()) {
+            udpExecutor = newPool("CrimsonSocks-UdpRoute");
+        }
+        return udpExecutor;
+    }
+
+    private static ExecutorService newPool(String name) {
+        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        return Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, name);
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    /** Shuts down the lookup executors (called on add-on unload). */
     public synchronized void shutdownResolver() {
-        ExecutorService executor = resolverExecutor;
-        resolverExecutor = null;
-        if (executor != null) {
-            executor.shutdownNow();
+        if (resolverExecutor != null) {
+            resolverExecutor.shutdownNow();
+            resolverExecutor = null;
+        }
+        if (udpExecutor != null) {
+            udpExecutor.shutdownNow();
+            udpExecutor = null;
         }
     }
 

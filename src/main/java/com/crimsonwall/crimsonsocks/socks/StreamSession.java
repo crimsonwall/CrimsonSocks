@@ -25,7 +25,9 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -59,9 +61,11 @@ public class StreamSession {
         private final Instant time;
         private volatile int historyId;
         private final boolean requestTruncated;
+        private final boolean responseTruncated;
 
         HttpExchange(byte[] request, byte[] response, String summary, int historyId) {
             this.requestTruncated = request != null && request.length > MAX_STORED_BYTES;
+            this.responseTruncated = response != null && response.length > MAX_STORED_BYTES;
             this.request = copyBounded(request, MAX_STORED_BYTES);
             this.response = copyBounded(response, MAX_STORED_BYTES);
             this.summary = summary == null ? "" : summary;
@@ -98,6 +102,16 @@ public class StreamSession {
         /** True if the stored request is shorter than the request that was sent. */
         public boolean isRequestTruncated() {
             return requestTruncated;
+        }
+
+        /** True if the stored response is shorter than the response that was received. */
+        public boolean isResponseTruncated() {
+            return responseTruncated;
+        }
+
+        /** Sets the History ID after the History thread writes the exchange. */
+        public void setHistoryId(int historyId) {
+            this.historyId = historyId;
         }
 
         private long size() {
@@ -175,6 +189,7 @@ public class StreamSession {
     private static final long MAX_EXCHANGE_BYTES = 8L * 1024 * 1024;
     private static final long MAX_WEBSOCKET_BYTES = 8L * 1024 * 1024;
     private static final long MAX_UDP_BYTES = 4L * 1024 * 1024;
+    private static final int MAX_NOTICES = 8;
 
     /** Recorded capture chunk boundary and timestamp for wire-faithful PCAP export. */
     public static final class CaptureChunk {
@@ -251,6 +266,8 @@ public class StreamSession {
     private final AtomicBoolean closeNotified = new AtomicBoolean(false);
     // These four stores and their byte counters are guarded by "stores".
     private final Object stores = new Object();
+    // Messages for the user. The set is its own lock.
+    private final Set<String> notices = new LinkedHashSet<>();
     private final Deque<HttpExchange> httpExchanges = new ArrayDeque<>();
     private final Deque<WebSocketMessage> webSocketMessages = new ArrayDeque<>();
     private long exchangeBytes;
@@ -334,26 +351,73 @@ public class StreamSession {
         }
     }
 
-    /** Drops the parsed stores. Raw capture buffers stay. */
-    void trimRetained() {
-        long freed;
+    /**
+     * Removes the oldest data of this session to free memory. Capture stays on for new data.
+     *
+     * <p>Each step takes from the store that holds the most bytes. A raw buffer is a prefix of the
+     * stream. Thus the method drops a whole raw buffer and stops capture for that direction only.
+     *
+     * @param wanted the number of bytes to free
+     * @return the number of bytes that were freed
+     */
+    long shed(long wanted) {
+        long freed = 0;
         synchronized (stores) {
-            freed = exchangeBytes + webSocketBytes + chunkBytes + udpBytes;
-            httpExchanges.clear();
-            webSocketMessages.clear();
-            captureChunks.clear();
-            udpDatagrams.clear();
-            exchangeBytes = 0;
-            webSocketBytes = 0;
-            chunkBytes = 0;
-            udpBytes = 0;
+            if (detached) {
+                return 0;
+            }
+            while (freed < wanted) {
+                long[] sizes = {exchangeBytes, webSocketBytes, chunkBytes, udpBytes,
+                    captureUp.length(), captureDown.length()};
+                int largest = 0;
+                for (int i = 1; i < sizes.length; i++) {
+                    if (sizes[i] > sizes[largest]) {
+                        largest = i;
+                    }
+                }
+                if (sizes[largest] <= 0) {
+                    break;
+                }
+                long step;
+                if (largest == 0) {
+                    step = httpExchanges.removeFirst().size();
+                    exchangeBytes -= step;
+                } else if (largest == 1) {
+                    step = webSocketMessages.removeFirst().payload.length;
+                    webSocketBytes -= step;
+                } else if (largest == 2) {
+                    step = captureChunks.removeFirst().data.length;
+                    chunkBytes -= step;
+                } else if (largest == 3) {
+                    step = udpDatagrams.removeFirst().payload.length;
+                    udpBytes -= step;
+                } else {
+                    step = (largest == 4 ? captureUp : captureDown).clearAndStop();
+                }
+                freed += step;
+            }
+            retainedBytes -= freed;
         }
-        // Also drop the raw buffers of this active stream. The server cannot evict an active
-        // stream, so without this a few large downloads can still pass the total capture cap.
-        // clearAndStop frees the bytes and stops further capture on this stream for its lifetime.
-        // The stream keeps relaying data; only its capture for inspection ends.
-        long rawFreed = captureUp.clearAndStop() + captureDown.clearAndStop();
-        notifyCaptured(-(freed + rawFreed));
+        if (freed > 0) {
+            addNotice("Capture memory limit reached. Old data of this stream was removed.");
+        }
+        return freed;
+    }
+
+    /** Adds a message that the session details show. Each message shows one time. */
+    public void addNotice(String notice) {
+        synchronized (notices) {
+            if (notice != null && notices.size() < MAX_NOTICES) {
+                notices.add(notice);
+            }
+        }
+    }
+
+    /** Returns all notices in one line, or an empty string. */
+    public String getNotice() {
+        synchronized (notices) {
+            return String.join(" ", notices);
+        }
     }
 
     /** Removes History links. The IDs belong to the old ZAP session. */
@@ -710,11 +774,13 @@ public class StreamSession {
         }
     }
 
-    public void addHttpExchange(byte[] request, byte[] response, String summary) {
-        addHttpExchange(request, response, summary, -1);
+    /** Stores one exchange and returns it, so the History ID can be set later. */
+    public HttpExchange addHttpExchange(byte[] request, byte[] response, String summary) {
+        return addHttpExchange(request, response, summary, -1);
     }
 
-    public void addHttpExchange(byte[] request, byte[] response, String summary, int historyId) {
+    public HttpExchange addHttpExchange(
+            byte[] request, byte[] response, String summary, int historyId) {
         HttpExchange exchange = new HttpExchange(request, response, summary, historyId);
         long delta;
         synchronized (stores) {
@@ -728,6 +794,7 @@ public class StreamSession {
             delta = exchangeBytes - before;
         }
         notifyCaptured(delta);
+        return exchange;
     }
 
     public void clearHttpExchanges() {

@@ -82,6 +82,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
     private JTextField upstreamHostField;
     private JSpinner upstreamPortSpinner;
     private JTextField upstreamUserField;
+    private JTextField upstreamAuthHostsField;
     private JPasswordField upstreamPasswordField;
     private JTextField upstreamChainField;
     private JComboBox<Choice> proxyDiscoveryCombo;
@@ -496,6 +497,13 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         upstreamPortSpinner = new JSpinner(new SpinnerNumberModel(8080, 1, 65535, 1));
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.port", upstreamPortSpinner);
 
+        // PAC and system modes send the credentials only to these proxies.
+        upstreamAuthHostsField = new JTextField(28);
+        upstreamAuthHostsField.setToolTipText(Constant.messages.getString(
+                "crimsonsocks.options.upstream.authHosts.tooltip"));
+        addLabeledRow(panel, row++, "crimsonsocks.options.upstream.authHosts",
+                upstreamAuthHostsField);
+
         upstreamUserField = new JTextField(22);
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.username", upstreamUserField);
 
@@ -638,6 +646,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
                 p.setUpstreamAuthMode(auth.value);
             }
             p.setUpstreamChain(upstreamChainField.getText());
+            p.setUpstreamAuthHosts(upstreamAuthHostsField.getText());
             Choice discovery = (Choice) proxyDiscoveryCombo.getSelectedItem();
             if (discovery != null) {
                 p.setProxyDiscoveryMode(discovery.value);
@@ -734,16 +743,17 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         Choice upstream = (Choice) upstreamModeCombo.getSelectedItem();
         boolean upstreamEnabled = upstream != null
                 && !CrimsonSocksParam.UPSTREAM_DIRECT.equals(upstream.value);
-        boolean discoveryManual = proxyDiscoveryCombo.getSelectedItem() instanceof Choice
-                && "MANUAL".equals(((Choice) proxyDiscoveryCombo.getSelectedItem()).value);
         Choice discovery = (Choice) proxyDiscoveryCombo.getSelectedItem();
         boolean manualMode = discovery != null && "MANUAL".equals(discovery.value);
         upstreamHostField.setEnabled(upstreamEnabled && manualMode);
         upstreamPortSpinner.setEnabled(upstreamEnabled && manualMode);
-        upstreamAuthModeCombo.setEnabled(upstreamEnabled);
-        upstreamUserField.setEnabled(upstreamEnabled);
-        upstreamPasswordField.setEnabled(upstreamEnabled);
-        showUpstreamPasswordCheck.setEnabled(upstreamEnabled);
+        // PAC and system modes find the proxy, but the user gives the credentials.
+        boolean credentials = upstreamEnabled || !manualMode;
+        upstreamAuthModeCombo.setEnabled(credentials);
+        upstreamUserField.setEnabled(credentials);
+        upstreamPasswordField.setEnabled(credentials);
+        showUpstreamPasswordCheck.setEnabled(credentials);
+        upstreamAuthHostsField.setEnabled(!manualMode);
         pacUrlField.setEnabled(discovery != null && "PAC".equals(discovery.value));
         upstreamChainField.setEnabled(discovery != null && "MANUAL".equals(discovery.value));
         Choice trust = (Choice) tlsTrustModeCombo.getSelectedItem();
@@ -910,6 +920,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         showUpstreamPasswordCheck.setSelected(false);
         upstreamPasswordField.setEchoChar(defaultEchoChar);
         upstreamChainField.setText(param.getUpstreamChain());
+        upstreamAuthHostsField.setText(param.getUpstreamAuthHosts());
         selectChoice(tlsTrustModeCombo, param.getTlsTrustMode());
         tlsCaPathField.setText(param.getTlsCaPath());
         tlsClientCertPathField.setText(param.getTlsClientCertPath());
@@ -978,7 +989,10 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         Choice upstream = (Choice) upstreamModeCombo.getSelectedItem();
         boolean upstreamEnabled = upstream != null
                 && !CrimsonSocksParam.UPSTREAM_DIRECT.equals(upstream.value);
-        if (upstreamEnabled) {
+        Choice discovery = (Choice) proxyDiscoveryCombo.getSelectedItem();
+        boolean manual = discovery == null || "MANUAL".equals(discovery.value);
+        // The proxy host field is off in PAC and system modes.
+        if (upstreamEnabled && manual) {
             String upHost = upstreamHostField.getText() == null
                     ? "" : upstreamHostField.getText().trim();
             if (upHost.isEmpty()) {
@@ -1025,6 +1039,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         Choice authMode = (Choice) upstreamAuthModeCombo.getSelectedItem();
         param.setUpstreamAuthMode(authMode != null ? authMode.value : "BASIC");
         param.setUpstreamChain(upstreamChainField.getText());
+        param.setUpstreamAuthHosts(upstreamAuthHostsField.getText());
         Choice discovery = (Choice) proxyDiscoveryCombo.getSelectedItem();
         param.setProxyDiscoveryMode(discovery != null ? discovery.value : "MANUAL");
         param.setPacUrl(pacUrlField.getText());

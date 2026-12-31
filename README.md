@@ -70,6 +70,7 @@ Use `--socks5-hostname` (not `--socks5`) so DNS is resolved by the proxy/upstrea
 | Max Total Capture | 64 MiB | Aggregate captured memory limit; oldest closed sessions evicted first |
 | Max Sessions | 2000 | Retained session history rows |
 | Upstream | Direct | Direct, HTTP CONNECT, or SOCKS5 upstream with optional credentials |
+| Credential hosts | Empty | PAC and system discovery send the proxy credentials only to these `host` or `host:port` entries (and to the configured proxy host and port) |
 | Timeouts | 10s handshake/connect, idle off | Applied to new connections |
 
 ### Host rules
@@ -100,12 +101,14 @@ Prefix `crimsonsocks`.
 - STARTTLS interception upgrades mid-stream TLS.
 - A TLS handshake error marks the stream `ERROR` and closes it. If no certificate can be made, the stream is relayed without interception and is labelled `TLS (not intercepted)`.
 - System and custom CA trust modes check the server host name.
-- Global upstream credentials are sent only to the configured upstream host and port.
+- Global upstream credentials are sent only to the configured upstream host and port, and to the listed credential hosts for PAC or system proxies. The stream details show a notice when the credentials are held back. The automation job uses `upstreamAuthHosts`.
+- When the total capture limit is full, the add-on removes old data from the streams that hold the most.
+- An HTTP/1.x message body over 10 MiB is not recorded. Later messages on the connection are still captured.
 - If system proxy or PAC lookup fails, the connection fails. It does not go direct.
 
 ## Security Notes
 
-- Binds to `127.0.0.1` by default. Binding to a non-loopback address without authentication is rejected; binding to a non-loopback address with authentication is allowed with a warning.
+- Binds to `127.0.0.1` by default. Binding to a non-loopback address without authentication is rejected. A running non-loopback server that loses authentication stops; binding to a non-loopback address with authentication is allowed with a warning.
 - ZAP's CA private key is never exposed or written by CrimsonSocks; only per-host leaf certs are minted in memory via the network add-on. SNI is validated before cert minting.
 - Proxy passwords are obfuscated (not encrypted) in ZAP config, never logged. Failed SOCKS5 auth attempts are rate-limited per source IP.
 - Capture memory is bounded per direction, per session count and globally.
