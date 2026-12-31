@@ -265,7 +265,19 @@ public class InspectionPipeline {
                 upstreamInputClosed.set(true);
             }
             if (peer instanceof SocketChannel && peer.isActive()) {
-                ((SocketChannel) peer).shutdownOutput();
+                SslHandler ssl = null;
+                if (tlsActive) {
+                    String name = clientSide ? "sslClient" : "sslServer";
+                    if (peer.pipeline().get(name) instanceof SslHandler handler) {
+                        ssl = handler;
+                    }
+                }
+                if (ssl != null) {
+                    // Send a TLS close_notify instead of a raw TCP FIN when interception is active.
+                    ssl.closeOutbound();
+                } else {
+                    ((SocketChannel) peer).shutdownOutput();
+                }
             } else {
                 fullClose();
                 return;

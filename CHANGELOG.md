@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- TLS interception sends a TLS close_notify when the client half-closes instead of a raw TCP FIN, so HTTP/2 streams close cleanly instead of ending in a `decode_error` alert.
+
 ## [1.1.1] - 2026-12-30
 
 ### Fixed
