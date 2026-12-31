@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [1.1.2] - 2026-12-31
+
+### Changed
+
+- The add-on display name now reads "Crimson Socks" (a space after "Crimson") everywhere it is shown: menus, tabs, dialogs, help and the options title.
 
 ### Added
 
@@ -9,6 +13,11 @@
 
 ### Fixed
 
+- The options page is at most 520 px wide under the real ZAP look and feel. It was 615 px and did not fit the 528 px options window.
+- The options pages fit the options window. Long text wraps.
+- The HAR export reports the installed add-on version.
+- The empty stream table text shows as formatted text, not as HTML source.
+- The tab icon is 16x16, as for the other add-ons.
 - A full capture limit removes old data from the largest streams. New streams keep their capture.
 - Slow UDP destinations no longer delay TCP connections. UDP datagrams keep their order, and a closed upstream association is opened again.
 - PAC and system proxy modes can authenticate to the listed proxies.

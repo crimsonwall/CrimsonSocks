@@ -50,7 +50,6 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTable;
-import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.ListSelectionModel;
 import javax.swing.table.AbstractTableModel;
@@ -75,7 +74,7 @@ public class OptionsHostRulesPanel extends AbstractParamPanel implements TableCe
     private RuleTableModel tableModel;
     private JTable rulesTable;
     private JTextField testHostField;
-    private JLabel testResultLabel;
+    private WrapText testResultLabel;
     private JButton editButton;
     private JButton duplicateButton;
     private JButton removeButton;
@@ -197,25 +196,14 @@ public class OptionsHostRulesPanel extends AbstractParamPanel implements TableCe
         gbc.gridwidth = 3;
         gbc.weightx = 1;
         gbc.fill = GridBagConstraints.HORIZONTAL;
-        testResultLabel = new JLabel(" ");
+        testResultLabel = new WrapText(" ");
         footer.add(testResultLabel, gbc);
 
         gbc.gridy = 2;
         gbc.weightx = 1;
-        JTextArea hint = new JTextArea(Constant.messages.getString(
+        WrapText hint = new WrapText(Constant.messages.getString(
                 "crimsonsocks.options.hostrules.semantics"));
-        hint.setEditable(false);
-        hint.setFocusable(false);
-        hint.setLineWrap(true);
-        hint.setWrapStyleWord(true);
-        hint.setOpaque(false);
-        hint.setBorder(null);
-        hint.setRows(3);
         hint.setFont(hint.getFont().deriveFont(hint.getFont().getSize2D() - 1f));
-        java.awt.Color hintFg = javax.swing.UIManager.getColor("Label.foreground");
-        if (hintFg != null) {
-            hint.setForeground(hintFg);
-        }
         footer.add(hint, gbc);
 
         content.add(footer, BorderLayout.SOUTH);

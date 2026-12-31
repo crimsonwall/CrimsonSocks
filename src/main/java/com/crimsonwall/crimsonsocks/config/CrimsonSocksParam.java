@@ -294,7 +294,7 @@ public class CrimsonSocksParam extends AbstractParam {
         redactionPatterns = nullToEmpty(
                 config.getString(REDACTION_PATTERNS_KEY, DEFAULT_REDACTION_PATTERNS));
 
-        LOGGER.debug("CrimsonSocks config loaded: enabled={}, bind={}:{}",
+        LOGGER.debug("Crimson Socks config loaded: enabled={}, bind={}:{}",
                 enabled, bindAddress, port);
     }
 

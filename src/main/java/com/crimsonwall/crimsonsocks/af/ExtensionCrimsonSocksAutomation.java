@@ -57,7 +57,7 @@ public class ExtensionCrimsonSocksAutomation extends ExtensionAdaptor {
         ExtensionCrimsonSocks main = Control.getSingleton()
                 .getExtensionLoader().getExtension(ExtensionCrimsonSocks.class);
         if (automation == null || main == null) {
-            LOGGER.warn("CrimsonSocks automation job not registered: missing extension");
+            LOGGER.warn("Crimson Socks automation job not registered: missing extension");
             return;
         }
         job = new CrimsonSocksAutomationJob(main);
@@ -77,6 +77,6 @@ public class ExtensionCrimsonSocksAutomation extends ExtensionAdaptor {
 
     @Override
     public String getDescription() {
-        return "Automation Framework job for CrimsonSocks configuration and lifecycle.";
+        return "Automation Framework job for Crimson Socks configuration and lifecycle.";
     }
 }

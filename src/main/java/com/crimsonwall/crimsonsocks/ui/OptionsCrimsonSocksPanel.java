@@ -60,18 +60,18 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
 
     private final ExtensionCrimsonSocks extension;
 
-    private JLabel optionsStatusLabel;
+    private WrapText optionsStatusLabel;
     private JCheckBox enabledCheckbox;
     private JTextField bindAddressField;
     private JSpinner portSpinner;
-    private JLabel bindWarningLabel;
+    private WrapText bindWarningLabel;
     private JComboBox<Choice> authModeCombo;
     private JTextField usernameField;
     private JPasswordField passwordField;
     private JCheckBox showPasswordCheck;
     private JComboBox<Choice> inspectionModeCombo;
     private JCheckBox tlsInterceptionCheckbox;
-    private JLabel caStatusLabel;
+    private WrapText caStatusLabel;
     private JButton exportCaButton;
     private JCheckBox feedHistoryCheckbox;
     private JSpinner maxCaptureSpinner;
@@ -111,7 +111,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
     private JTextField upstreamTestHostField;
     private JSpinner upstreamTestPortSpinner;
     private JButton upstreamTestButton;
-    private JLabel upstreamTestResultLabel;
+    private WrapText upstreamTestResultLabel;
     private JScrollPane scrollPane;
     private JCheckBox showUpstreamPasswordCheck;
     private File lastExportDir;
@@ -139,7 +139,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
         content.setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
 
-        optionsStatusLabel = new JLabel(" ");
+        optionsStatusLabel = new WrapText(" ");
         optionsStatusLabel.setBorder(BorderFactory.createEmptyBorder(2, 4, 8, 4));
         content.add(optionsStatusLabel);
 
@@ -201,19 +201,8 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         gbc.gridwidth = 2;
         gbc.weightx = 1.0;
         gbc.fill = GridBagConstraints.HORIZONTAL;
-        JTextArea hint = new JTextArea(Constant.messages.getString(key));
-        hint.setEditable(false);
-        hint.setFocusable(false);
-        hint.setLineWrap(true);
-        hint.setWrapStyleWord(true);
-        hint.setOpaque(false);
-        hint.setBorder(null);
-        hint.setRows(3);
+        WrapText hint = new WrapText(Constant.messages.getString(key));
         hint.setFont(hint.getFont().deriveFont(hint.getFont().getSize2D() - 1f));
-        java.awt.Color fg = UIManager.getColor("Label.foreground");
-        if (fg != null) {
-            hint.setForeground(fg);
-        }
         panel.add(hint, gbc);
     }
 
@@ -233,7 +222,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         panel.add(enabledCheckbox, gbc);
         row++;
 
-        bindAddressField = new JTextField("127.0.0.1", 22);
+        bindAddressField = new JTextField("127.0.0.1", 16);
         bindAddressField.setToolTipText(Constant.messages.getString("crimsonsocks.options.bind.tooltip"));
         bindAddressField.getDocument().addDocumentListener(new SimpleDocumentListener(this::onDependentFieldChanged));
         addLabeledRow(panel, row++, "crimsonsocks.options.bindAddress", bindAddressField);
@@ -246,7 +235,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         gbc.gridx = 0;
         gbc.gridy = row++;
         gbc.gridwidth = 2;
-        bindWarningLabel = new JLabel(" ");
+        bindWarningLabel = new WrapText(" ");
         panel.add(bindWarningLabel, gbc);
 
         return panel;
@@ -263,10 +252,10 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         authModeCombo.addActionListener(e -> onDependentFieldChanged());
         addLabeledRow(panel, row++, "crimsonsocks.options.authMode", authModeCombo);
 
-        usernameField = new JTextField(22);
+        usernameField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.username", usernameField);
 
-        passwordField = new JPasswordField(22);
+        passwordField = new JPasswordField(16);
         JPanel pwPanel = new JPanel(new BorderLayout(4, 0));
         pwPanel.add(passwordField, BorderLayout.CENTER);
         showPasswordCheck = new JCheckBox(
@@ -303,7 +292,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         gbc.gridx = 0;
         gbc.gridy = row++;
         gbc.gridwidth = 2;
-        caStatusLabel = new JLabel(" ");
+        caStatusLabel = new WrapText(" ");
         panel.add(caStatusLabel, gbc);
 
         gbc = baseGbc();
@@ -338,22 +327,22 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         tlsTrustModeCombo.addActionListener(e -> onDependentFieldChanged());
         addLabeledRow(panel, row++, "crimsonsocks.options.tlsTrustMode", tlsTrustModeCombo);
 
-        tlsCaPathField = new JTextField(24);
+        tlsCaPathField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.tlsCaPath", tlsCaPathField);
 
-        tlsClientCertPathField = new JTextField(24);
+        tlsClientCertPathField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.tlsClientCertPath",
                 tlsClientCertPathField);
 
-        tlsClientKeyPathField = new JTextField(24);
+        tlsClientKeyPathField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.tlsClientKeyPath",
                 tlsClientKeyPathField);
 
-        tlsClientKeyPasswordField = new JPasswordField(24);
+        tlsClientKeyPasswordField = new JPasswordField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.tlsClientKeyPassword",
                 tlsClientKeyPasswordField);
 
-        upstreamSniOverrideField = new JTextField(24);
+        upstreamSniOverrideField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.upstreamSniOverride",
                 upstreamSniOverrideField);
 
@@ -383,7 +372,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         dnsModeCombo.addActionListener(e -> onDependentFieldChanged());
         addLabeledRow(panel, row++, "crimsonsocks.options.dnsMode", dnsModeCombo);
 
-        dnsServersField = new JTextField(28);
+        dnsServersField = new JTextField(16);
         dnsServersField.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.dnsServers.tooltip"));
         addLabeledRow(panel, row++, "crimsonsocks.options.dnsServers", dnsServersField);
@@ -391,10 +380,10 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         dnsTimeoutSpinner = new JSpinner(new SpinnerNumberModel(3000, 200, 60000, 500));
         addLabeledRow(panel, row++, "crimsonsocks.options.dnsTimeout", dnsTimeoutSpinner);
 
-        dnsStaticHostsArea = new JTextArea(3, 28);
+        dnsStaticHostsArea = new JTextArea(3, 18);
         dnsStaticHostsArea.setLineWrap(false);
         JScrollPane hostsScroll = new JScrollPane(dnsStaticHostsArea);
-        hostsScroll.setPreferredSize(new Dimension(320, 70));
+        hostsScroll.setPreferredSize(new Dimension(220, 70));
         addLabeledRow(panel, row++, "crimsonsocks.options.dnsStaticHosts", hostsScroll);
 
         GridBagConstraints gbc = baseGbc();
@@ -419,7 +408,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
                 Constant.messages.getString("crimsonsocks.options.audit.enabled"));
         auditEnabledCheck.addActionListener(e -> onDependentFieldChanged());
         panel.add(auditEnabledCheck, gbc);
-        auditPathField = new JTextField(28);
+        auditPathField = new JTextField(16);
         auditPathField.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.audit.path.tooltip"));
         addLabeledRow(panel, row++, "crimsonsocks.options.audit.path", auditPathField);
@@ -431,11 +420,11 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
                 Constant.messages.getString("crimsonsocks.options.redact.enabled"));
         redactSensitiveCheck.addActionListener(e -> onDependentFieldChanged());
         panel.add(redactSensitiveCheck, gbc);
-        redactionPatternsArea = new JTextArea(2, 28);
+        redactionPatternsArea = new JTextArea(2, 18);
         redactionPatternsArea.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.redact.patterns.tooltip"));
         JScrollPane redactScroll = new JScrollPane(redactionPatternsArea);
-        redactScroll.setPreferredSize(new Dimension(320, 52));
+        redactScroll.setPreferredSize(new Dimension(220, 52));
         addLabeledRow(panel, row++, "crimsonsocks.options.redact.patterns", redactScroll);
         addHintRow(panel, row, "crimsonsocks.options.audit.hint");
         return panel;
@@ -477,7 +466,7 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         });
         proxyDiscoveryCombo.addActionListener(e -> onDependentFieldChanged());
         addLabeledRow(panel, row++, "crimsonsocks.options.proxyDiscovery", proxyDiscoveryCombo);
-        pacUrlField = new JTextField(24);
+        pacUrlField = new JTextField(16);
         pacUrlField.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.pacUrl.tooltip"));
         addLabeledRow(panel, row++, "crimsonsocks.options.pacUrl", pacUrlField);
@@ -491,23 +480,23 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.authMode",
                 upstreamAuthModeCombo);
 
-        upstreamHostField = new JTextField(22);
+        upstreamHostField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.host", upstreamHostField);
 
         upstreamPortSpinner = new JSpinner(new SpinnerNumberModel(8080, 1, 65535, 1));
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.port", upstreamPortSpinner);
 
         // PAC and system modes send the credentials only to these proxies.
-        upstreamAuthHostsField = new JTextField(28);
+        upstreamAuthHostsField = new JTextField(16);
         upstreamAuthHostsField.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.upstream.authHosts.tooltip"));
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.authHosts",
                 upstreamAuthHostsField);
 
-        upstreamUserField = new JTextField(22);
+        upstreamUserField = new JTextField(16);
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.username", upstreamUserField);
 
-        upstreamPasswordField = new JPasswordField(22);
+        upstreamPasswordField = new JPasswordField(16);
         JPanel upstreamPwPanel = new JPanel(new BorderLayout(4, 0));
         upstreamPwPanel.add(upstreamPasswordField, BorderLayout.CENTER);
         showUpstreamPasswordCheck = new JCheckBox(
@@ -516,12 +505,14 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
                 showUpstreamPasswordCheck.isSelected() ? (char) 0 : defaultEchoChar));
         upstreamPwPanel.add(showUpstreamPasswordCheck, BorderLayout.EAST);
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.password", upstreamPwPanel);
-        upstreamChainField = new JTextField(28);
+        upstreamChainField = new JTextField(16);
         upstreamChainField.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.upstream.chain.tooltip"));
         addLabeledRow(panel, row++, "crimsonsocks.options.upstream.chain", upstreamChainField);
         addHintRow(panel, row++, "crimsonsocks.options.upstream.hint");
 
+        // The test row is split over two lines. One wide row of host, port,
+        // spinner and button asked for more width than the options window gives.
         JPanel testPanel = new JPanel(new GridBagLayout());
         testPanel.setBorder(BorderFactory.createTitledBorder(Constant.messages.getString(
                 "crimsonsocks.options.upstream.test.title")));
@@ -533,30 +524,35 @@ public class OptionsCrimsonSocksPanel extends AbstractParamPanel {
                 "crimsonsocks.options.upstream.test.host")), tg);
         tg.gridx = 1;
         tg.weightx = 1;
+        tg.fill = GridBagConstraints.HORIZONTAL;
         upstreamTestHostField = new JTextField(
-                uiState.get("upstream.test.host", "example.com"), 18);
+                uiState.get("upstream.test.host", "example.com"), 12);
         upstreamTestHostField.setToolTipText(Constant.messages.getString(
                 "crimsonsocks.options.upstream.test.host.tooltip"));
         testPanel.add(upstreamTestHostField, tg);
-        tg.gridx = 2;
+        tg.gridx = 0;
+        tg.gridy = ++testRow;
         tg.weightx = 0;
+        tg.fill = GridBagConstraints.NONE;
         testPanel.add(new JLabel(Constant.messages.getString(
                 "crimsonsocks.options.upstream.test.port")), tg);
-        tg.gridx = 3;
+        tg.gridx = 1;
         upstreamTestPortSpinner = new JSpinner(new SpinnerNumberModel(
                 clampTestPort(uiState.getInt("upstream.test.port", 443)), 1, 65535, 1));
         testPanel.add(upstreamTestPortSpinner, tg);
-        tg.gridx = 4;
+        tg.gridx = 0;
+        tg.gridy = ++testRow;
+        tg.gridwidth = 2;
         upstreamTestButton = new JButton(Constant.messages.getString(
                 "crimsonsocks.options.upstream.test.button"));
         upstreamTestButton.addActionListener(e -> testUpstream());
         testPanel.add(upstreamTestButton, tg);
         tg.gridx = 0;
         tg.gridy = ++testRow;
-        tg.gridwidth = 5;
+        tg.gridwidth = 2;
         tg.weightx = 1;
         tg.fill = GridBagConstraints.HORIZONTAL;
-        upstreamTestResultLabel = new JLabel(" ");
+        upstreamTestResultLabel = new WrapText(" ");
         testPanel.add(upstreamTestResultLabel, tg);
 
         GridBagConstraints sectionGbc = baseGbc();

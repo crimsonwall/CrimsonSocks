@@ -117,7 +117,7 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
         try {
             if (parameters.getProfile() != null && !parameters.getProfile().isBlank()) {
                 extension.importProfile(Paths.get(parameters.getProfile()));
-                progress.info("Imported CrimsonSocks profile " + parameters.getProfile());
+                progress.info("Imported Crimson Socks profile " + parameters.getProfile());
             }
             CrimsonSocksParam p = extension.getParam();
             if (parameters.getBindAddress() != null && !parameters.getBindAddress().isBlank()) {
@@ -161,26 +161,26 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
             switch (action) {
                 case "stop":
                     extension.stopServer();
-                    progress.info("CrimsonSocks server stopped");
+                    progress.info("Crimson Socks server stopped");
                     break;
                 case "apply":
                     p.setEnabled(true);
                     extension.applySettings();
-                    progress.info("CrimsonSocks settings applied");
+                    progress.info("Crimson Socks settings applied");
                     break;
                 case "restart":
                     extension.restartServer();
-                    progress.info("CrimsonSocks server restarted");
+                    progress.info("Crimson Socks server restarted");
                     break;
                 case "start":
                 default:
                     extension.startServer();
-                    progress.info("CrimsonSocks server started on " + p.getBindAddress()
+                    progress.info("Crimson Socks server started on " + p.getBindAddress()
                             + ":" + p.getPort());
                     break;
             }
         } catch (Exception e) {
-            progress.error("CrimsonSocks automation job failed: " + e.getMessage());
+            progress.error("Crimson Socks automation job failed: " + e.getMessage());
         }
     }
 
@@ -206,7 +206,7 @@ public class CrimsonSocksAutomationJob extends AutomationJob {
 
     @Override
     public String getSummary() {
-        return "CrimsonSocks proxy control";
+        return "Crimson Socks proxy control";
     }
 
     @Override

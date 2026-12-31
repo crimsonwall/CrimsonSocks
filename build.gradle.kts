@@ -14,7 +14,7 @@ val automationAddonJar = providers.gradleProperty("automationAddonJar").getOrEls
 )
 
 zapAddOn {
-    addOnName.set("CrimsonSocks")
+    addOnName.set("Crimson Socks")
     addOnStatus.set(AddOnStatus.BETA)
 
     manifest {

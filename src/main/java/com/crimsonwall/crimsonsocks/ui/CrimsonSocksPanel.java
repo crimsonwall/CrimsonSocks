@@ -17,6 +17,7 @@
  */
 package com.crimsonwall.crimsonsocks.ui;
 
+import org.zaproxy.zap.utils.ZapHtmlLabel;
 import com.crimsonwall.crimsonsocks.ExtensionCrimsonSocks;
 import com.crimsonwall.crimsonsocks.config.CrimsonSocksParam;
 import com.crimsonwall.crimsonsocks.export.PcapWriter;
@@ -122,7 +123,8 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
     private final JTable streamTable;
     private final CardLayout tableCards = new CardLayout();
     private final JPanel tableCardsPanel = new JPanel(tableCards);
-    private final JLabel emptyTableLabel = new JLabel("", SwingConstants.CENTER);
+    // The text is fixed. ZAP shows HTML only in this label type.
+    private final JLabel emptyTableLabel = new ZapHtmlLabel("");
     private final JLabel statusLabel;
     private final JButton startStopButton;
     private final JToggleButton pauseButton;
@@ -331,6 +333,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         JScrollPane tableScroll = new JScrollPane(streamTable);
         emptyTableLabel.setBorder(BorderFactory.createEmptyBorder(24, 24, 24, 24));
         emptyTableLabel.setVerticalAlignment(SwingConstants.CENTER);
+        emptyTableLabel.setHorizontalAlignment(SwingConstants.CENTER);
         tableCardsPanel.add(tableScroll, "table");
         tableCardsPanel.add(emptyTableLabel, "empty");
         splitPane.setTopComponent(tableCardsPanel);
@@ -1552,8 +1555,10 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
             return;
         }
         JSONObject creator = new JSONObject();
-        creator.put("name", "CrimsonSocks");
-        creator.put("version", "1.1.0");
+        creator.put("name", "Crimson Socks");
+        // The add-on object is not set when a test builds this panel.
+        creator.put("version", extension.getAddOn() == null
+                ? "unknown" : extension.getAddOn().getVersion().toString());
         JSONObject log = new JSONObject();
         log.put("version", "1.2");
         log.put("creator", creator);
@@ -1655,7 +1660,7 @@ public class CrimsonSocksPanel extends AbstractPanel implements SocksServer.Sess
         entry.put("cache", new JSONObject());
         entry.put("timings", timings);
         entry.put("serverIPAddress", session.getResolvedTargetString());
-        entry.put("comment", "CrimsonSocks session #" + session.getId());
+        entry.put("comment", "Crimson Socks session #" + session.getId());
         return entry;
     }
 

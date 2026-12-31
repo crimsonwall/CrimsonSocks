@@ -98,7 +98,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         ZapCertProvider provider = ZapCertProvider.getInstance();
         provider.configureClientTls(param);
         boolean ok = provider.initialize();
-        LOGGER.info("CrimsonSocks hooked; TLS interception available: {}",
+        LOGGER.info("Crimson Socks hooked; TLS interception available: {}",
                 ok ? "yes" : "no (" + provider.getLastError() + ")");
 
         extensionHook.addSessionListener(new SessionReset());
@@ -114,7 +114,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         try {
             this.apiImplementor = new CrimsonSocksAPI(this);
             extensionHook.addApiImplementor(apiImplementor);
-            LOGGER.info("CrimsonSocks API registered");
+            LOGGER.info("Crimson Socks API registered");
         } catch (Exception e) {
             LOGGER.warn("Failed to register API", e);
         }
@@ -169,7 +169,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
                 updatePanelStatus();
                 if (hasView() && View.isInitialised()) {
                     EventQueue.invokeLater(() -> View.getSingleton().showWarningDialog(
-                            "CrimsonSocks failed to start: " + e.getMessage()));
+                            "Crimson Socks failed to start: " + e.getMessage()));
                 }
             }
         }
@@ -203,7 +203,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
         apiImplementor = null;
         hostRuleStorage = null;
         param = null;
-        LOGGER.info("CrimsonSocks extension unloaded");
+        LOGGER.info("Crimson Socks extension unloaded");
     }
 
     @Override
@@ -310,7 +310,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
                 LOGGER.error("Failed to restart SOCKS server: {}", e.getMessage());
                 if (hasView() && View.isInitialised()) {
                     EventQueue.invokeLater(() -> View.getSingleton().showWarningDialog(
-                            "Failed to restart CrimsonSocks server: " + e.getMessage()));
+                            "Failed to restart Crimson Socks server: " + e.getMessage()));
                 }
             }
         }
@@ -542,7 +542,7 @@ public class ExtensionCrimsonSocks extends ExtensionAdaptor {
                 cachedIcon = new ImageIcon(DisplayUtils.getScaledIcon(
                         ExtensionCrimsonSocks.class.getResource("crimsonsocks-icon.png")).getImage());
             } catch (RuntimeException e) {
-                LOGGER.debug("Could not load CrimsonSocks icon", e);
+                LOGGER.debug("Could not load Crimson Socks icon", e);
                 cachedIcon = new ImageIcon();
             }
         }

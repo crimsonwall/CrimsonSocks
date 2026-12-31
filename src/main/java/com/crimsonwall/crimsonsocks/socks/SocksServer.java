@@ -180,7 +180,7 @@ public class SocksServer {
             startedPort = param.getPort();
             lastError = null;
 
-            LOGGER.info("CrimsonSocks SOCKS5 server started on {}:{}", param.getBindAddress(),
+            LOGGER.info("Crimson Socks SOCKS5 server started on {}:{}", param.getBindAddress(),
                     param.getPort());
         } catch (Exception e) {
             lastError = describeBindError(e);
@@ -300,7 +300,7 @@ public class SocksServer {
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         }
-        LOGGER.info("CrimsonSocks SOCKS5 server stopped");
+        LOGGER.info("Crimson Socks SOCKS5 server stopped");
     }
 
     public boolean isRunning() {

@@ -1,4 +1,4 @@
-# CrimsonSocks
+# Crimson Socks
 
 SOCKS5/SOCKS4 proxy server add-on for [ZAP](https://www.zaproxy.org/) (Zed Attack Proxy) that captures and inspects TCP traffic, optionally intercepts TLS with ZAP's root CA, reassembles HTTP/1.x into ZAP History, and supports upstream proxy chaining for restricted networks.
 
@@ -29,7 +29,7 @@ SOCKS5/SOCKS4 proxy server add-on for [ZAP](https://www.zaproxy.org/) (Zed Attac
 ./gradlew jarZapAddOn
 ```
 
-Produces `build/zapAddOn/bin/crimsonsocks-beta-1.1.0.zap`.
+Produces `build/zapAddOn/bin/crimsonsocks-beta-1.1.2.zap`.
 
 Run tests with:
 
@@ -40,10 +40,10 @@ Run tests with:
 ## Usage
 
 1. Download the `.zap` file from the [releases page](https://github.com/crimsonwall/CrimsonSocks/releases) and load it in ZAP via **File > Load Add-on File...**
-2. Configure via **Tools → Options → CrimsonSocks** (and **Host Rules**)
-3. Click **Start** in the CrimsonSocks panel (or enable the server in Options and save)
+2. Configure via **Tools → Options → Crimson Socks** (and **Host Rules**)
+3. Click **Start** in the Crimson Socks panel (or enable the server in Options and save)
 4. Point your application at `127.0.0.1:1080` (SOCKS5/SOCKS4/UDP)
-5. View captured streams in the CrimsonSocks panel (**View → Show Tab → CrimsonSocks**)
+5. View captured streams in the Crimson Socks panel (**View → Show Tab → Crimson Socks**)
 
 Example with curl:
 
@@ -109,7 +109,7 @@ Prefix `crimsonsocks`.
 ## Security Notes
 
 - Binds to `127.0.0.1` by default. Binding to a non-loopback address without authentication is rejected. A running non-loopback server that loses authentication stops; binding to a non-loopback address with authentication is allowed with a warning.
-- ZAP's CA private key is never exposed or written by CrimsonSocks; only per-host leaf certs are minted in memory via the network add-on. SNI is validated before cert minting.
+- ZAP's CA private key is never exposed or written by Crimson Socks; only per-host leaf certs are minted in memory via the network add-on. SNI is validated before cert minting.
 - Proxy passwords are obfuscated (not encrypted) in ZAP config, never logged. Failed SOCKS5 auth attempts are rate-limited per source IP.
 - Capture memory is bounded per direction, per session count and globally.
 - API export actions only allow new files inside ZAP home; CA exports require `.pem/.crt/.cer`.

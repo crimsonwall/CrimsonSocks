@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8"/>
-<title>CrimsonSocks Help</title>
+<title>Crimson Socks Help</title>
 <style>
 body { font-family: sans-serif; line-height: 1.4; }
 code, pre { font-family: monospace; }
@@ -12,9 +12,9 @@ pre { background: #f4f4f4; padding: 8px; border: 1px solid #ddd; }
 </head>
 <body>
 <a name="crimsonsocks"></a>
-<h1>CrimsonSocks</h1>
+<h1>Crimson Socks</h1>
 
-<p>CrimsonSocks is a ZAP add-on that runs an embedded <strong>SOCKS5/SOCKS4 proxy server</strong> so arbitrary applications can route TCP (and SOCKS5 UDP) traffic through ZAP. Connections can be inspected (captured as raw bytes, shown as hex/text, optionally TLS-intercepted and HTTP-reassembled into ZAP History) or passed through untouched.</p>
+<p>Crimson Socks is a ZAP add-on that runs an embedded <strong>SOCKS5/SOCKS4 proxy server</strong> so arbitrary applications can route TCP (and SOCKS5 UDP) traffic through ZAP. Connections can be inspected (captured as raw bytes, shown as hex/text, optionally TLS-intercepted and HTTP-reassembled into ZAP History) or passed through untouched.</p>
 
 <h2>Features</h2>
 <ul>
@@ -45,8 +45,8 @@ pre { background: #f4f4f4; padding: 8px; border: 1px solid #ddd; }
 </ul>
 
 <a name="crimsonsocks.options"></a>
-<h2>Options: CrimsonSocks</h2>
-<p>Open <strong>Tools &rarr; Options &rarr; CrimsonSocks</strong>. Settings are grouped into sections:</p>
+<h2>Options: Crimson Socks</h2>
+<p>Open <strong>Tools &rarr; Options &rarr; Crimson Socks</strong>. Settings are grouped into sections:</p>
 
 <h3>Server</h3>
 <ul>
@@ -117,10 +117,10 @@ pre { background: #f4f4f4; padding: 8px; border: 1px solid #ddd; }
 <li>The default rule inspects loopback destinations (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>); everything else follows the global mode.</li>
 </ul>
 
-<h2>CrimsonSocks Panel</h2>
-<p>The status panel appears under <strong>View &rarr; Show Tab &rarr; CrimsonSocks</strong>.</p>
+<h2>Crimson Socks Panel</h2>
+<p>The status panel appears under <strong>View &rarr; Show Tab &rarr; Crimson Socks</strong>.</p>
 <ul>
-<li><strong>Toolbar</strong>: Start/Stop, Clear History (removes closed sessions; active sessions remain visible), Disconnect All (confirms, closes active connections and clears history), Pause/Resume UI updates, Export menu, and Settings menu (CrimsonSocks Options, Host Rules, Connectivity probe, Export/Import configuration profile, Export ZAP CA). A separate filter row has a text search field (Escape clears it), state filter (All/Active/Closed/Errors/Inspected/Pass-through) and Reset button. Empty states explain when there are no streams or no filter matches.</li>
+<li><strong>Toolbar</strong>: Start/Stop, Clear History (removes closed sessions; active sessions remain visible), Disconnect All (confirms, closes active connections and clears history), Pause/Resume UI updates, Export menu, and Settings menu (Crimson Socks Options, Host Rules, Connectivity probe, Export/Import configuration profile, Export ZAP CA). A separate filter row has a text search field (Escape clears it), state filter (All/Active/Closed/Errors/Inspected/Pass-through) and Reset button. Empty states explain when there are no streams or no filter matches.</li>
 <li><strong>Status row</strong>: listening address, active/total counts, paused indicator, or stopped state with a friendly last error. On the right are quick <strong>Capture</strong> (Pass-through/Inspect) and <strong>TLS MITM</strong> controls that apply to new connections without opening Options (TLS is disabled when unavailable).</li>
 <li><strong>Table</strong>: ID, local start time, client, target, matched rule, mode (Pass-through/Inspect/Inspect + TLS), bytes up/down, state, duration. Columns sort by typed values; default order is newest first. Right-click for copy/filter, one-click host rules (Always inspect this host / Pass through this host / Manage host rules), close connection, open last HTTP exchange in History or Requester, and raw exports.</li>
 <li><strong>Summary tab</strong>: structured stream metadata (client, target, resolved target, rule, detected protocol, durations, bytes, captured/truncated amounts, TLS SNI/protocol/cipher/certificate/ALPN, HTTP exchange count, error). With no selection it shows onboarding instructions with direct buttons for Options, Host Rules and Export ZAP CA plus a copyable curl/proxychains snippet.</li>
