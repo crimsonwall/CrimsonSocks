@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- MCP tools for AI clients. They load only when the ZAP MCP add-on is installed. Results are redacted.
+
 ## [1.1.2] - 2026-12-31
 
 ### Changed
